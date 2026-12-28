@@ -55,7 +55,8 @@ enum FeedClient {
         request.setValue("https://www.kuaishou.com/new-reco", forHTTPHeaderField: "Referer")
         request.setValue("https://www.kuaishou.com", forHTTPHeaderField: "Origin")
         request.setValue(GuestSession.shared.kww, forHTTPHeaderField: "kww")
-        request.setValue(GuestSession.shared.cookieHeader, forHTTPHeaderField: "Cookie")
+        let cookie = await MainActor.run { Session.shared.cookieHeader }
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
         request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
         request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")

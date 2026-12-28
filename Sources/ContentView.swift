@@ -88,7 +88,12 @@ struct ContentView: View {
     @State private var index = 0
     @State private var dragOffset: CGFloat = 0
     @State private var userPaused = false
-    @State private var showLoginHint = false
+    @State private var showLogin = false
+    @State private var showComments = false
+    @State private var likedIds: Set<String> = []
+    @State private var collectedIds: Set<String> = []
+    @State private var toast: String? = nil
+    @ObservedObject private var session = Session.shared
 
     var body: some View {
         GeometryReader { geo in
@@ -102,6 +107,15 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     statusBar
                     Spacer()
+                    if let toast {
+                        Text(toast)
+                            .font(.caption)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Color.black.opacity(0.7))
+                            .cornerRadius(10)
+                            .padding(.bottom, 90)
+                    }
                 }
             }
         }
@@ -115,10 +129,11 @@ struct ContentView: View {
             syncPlayback()
             maybeLoadMore()
         }
-        .alert("需要登录", isPresented: $showLoginHint) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text("点赞、评论等互动需要登录，下一版再加。")
+        .sheet(isPresented: $showLogin) { LoginView() }
+        .sheet(isPresented: $showComments) {
+            if model.items.indices.contains(index) {
+                NavigationView { CommentsView(photoId: model.items[index].id) }
+            }
         }
     }
 
@@ -138,6 +153,44 @@ struct ContentView: View {
         }
     }
 
+    private func showToast(_ text: String) {
+        toast = text
+        Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if toast == text { toast = nil }
+        }
+    }
+
+    // Like/collect endpoint paths are best guesses (not in reference
+    // material); result codes are toasted so misses are diagnosable.
+    @MainActor
+    private func toggleLike(_ item: FeedItem) async {
+        guard session.isLoggedIn else { showLogin = true; return }
+        let resp = await KSAPI.post(path: "/rest/v/photo/like",
+                                    body: ["photoId": item.id])
+        if resp.resultCode == 1 {
+            if likedIds.contains(item.id) { likedIds.remove(item.id) }
+            else { likedIds.insert(item.id) }
+            showToast("点赞成功 result=1")
+        } else {
+            showToast("点赞失败 result=\(resp.resultCode.map(String.init) ?? "?") \(resp.rawPreview.prefix(120))")
+        }
+    }
+
+    @MainActor
+    private func toggleCollect(_ item: FeedItem) async {
+        guard session.isLoggedIn else { showLogin = true; return }
+        let resp = await KSAPI.post(path: "/rest/v/photo/collect",
+                                    body: ["photoId": item.id])
+        if resp.resultCode == 1 {
+            if collectedIds.contains(item.id) { collectedIds.remove(item.id) }
+            else { collectedIds.insert(item.id) }
+            showToast("收藏成功 result=1")
+        } else {
+            showToast("收藏失败 result=\(resp.resultCode.map(String.init) ?? "?") \(resp.rawPreview.prefix(120))")
+        }
+    }
+
     // MARK: - Pager
 
     private func pager(height: CGFloat) -> some View {
@@ -148,7 +201,11 @@ struct ContentView: View {
                               player: pool.player(for: model.items[i]),
                               isCurrent: i == index,
                               userPaused: userPaused,
-                              onInteract: { showLoginHint = true })
+                              liked: likedIds.contains(model.items[i].id),
+                              collected: collectedIds.contains(model.items[i].id),
+                              onLike: { Task { await toggleLike(model.items[i]) } },
+                              onCollect: { Task { await toggleCollect(model.items[i]) } },
+                              onComment: { showComments = true })
                     .frame(height: height)
                     .offset(y: CGFloat(i - index) * height + dragOffset)
             }
@@ -156,6 +213,11 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if model.items.indices.contains(index) {
+                Task { await toggleLike(model.items[index]) }
+            }
+        }
         .onTapGesture {
             userPaused.toggle()
             syncPlayback()
@@ -212,6 +274,21 @@ struct ContentView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .disabled(model.loading)
+            if session.isLoggedIn {
+                Menu {
+                    Button("退出登录", role: .destructive) {
+                        session.logout()
+                        LoginWebView.clearWebCookies()
+                    }
+                } label: {
+                    Label(session.userName.isEmpty ? "已登录" : session.userName,
+                          systemImage: "person.crop.circle.fill")
+                        .font(.caption2)
+                }
+            } else {
+                Button("登录") { showLogin = true }
+                    .font(.caption2.bold())
+            }
         }
         .foregroundColor(.white.opacity(0.85))
         .padding(.horizontal, 12)
@@ -258,78 +335,102 @@ struct VideoPageView: View {
     let player: AVPlayer?
     let isCurrent: Bool
     let userPaused: Bool
-    let onInteract: () -> Void
+    let liked: Bool
+    let collected: Bool
+    let onLike: () -> Void
+    let onCollect: () -> Void
+    let onComment: () -> Void
 
     var body: some View {
-        ZStack {
-            Color.black
-            // Cover as placeholder until the first frame renders.
-            AsyncImage(url: item.coverURL) { image in
-                image.resizable().aspectRatio(contentMode: .fill)
-            } placeholder: {
+        GeometryReader { geo in
+            ZStack {
                 Color.black
-            }
-            .clipped()
-
-            if let player {
-                PlayerLayerView(player: player)
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundColor(.orange)
-                    Text("这条没有可播放的视频地址")
-                        .foregroundColor(.white.opacity(0.8))
+                // Cover placeholder, strictly bounded to the page size so
+                // fill-mode images cannot widen the layout (v0.2 overflow).
+                AsyncImage(url: item.coverURL) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Color.black
                 }
-            }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
 
-            if isCurrent && userPaused {
-                Image(systemName: "play.circle.fill")
-                    .font(.system(size: 72))
-                    .foregroundColor(.white.opacity(0.85))
-                    .shadow(radius: 8)
-            }
-
-            VStack {
-                Spacer()
-                HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("@\(item.authorName)")
-                            .font(.headline)
-                        if !item.caption.isEmpty {
-                            Text(item.caption)
-                                .font(.subheadline)
-                                .lineLimit(3)
-                        }
+                if let player {
+                    PlayerLayerView(player: player)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundColor(.orange)
+                        Text("这条没有可播放的视频地址")
+                            .foregroundColor(.white.opacity(0.8))
                     }
-                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                }
+
+                if isCurrent && userPaused {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 72))
+                        .foregroundColor(.white.opacity(0.85))
+                        .shadow(radius: 8)
+                }
+
+                // Bottom overlay: caption left (width-capped), action rail
+                // right with safe trailing inset.
+                VStack {
                     Spacer()
-                    VStack(spacing: 20) {
-                        railButton(icon: "heart.fill", count: item.likeCount)
-                        railButton(icon: "bubble.left.fill", count: item.commentCount)
+                    HStack(alignment: .bottom, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("@\(item.authorName)")
+                                .font(.headline)
+                                .lineLimit(1)
+                            if !item.caption.isEmpty {
+                                Text(item.caption)
+                                    .font(.subheadline)
+                                    .lineLimit(3)
+                            }
+                        }
+                        .frame(maxWidth: max(0, geo.size.width - 110), alignment: .leading)
+                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                        Spacer(minLength: 0)
+                        VStack(spacing: 22) {
+                            railButton(icon: "heart.fill", count: item.likeCount,
+                                       active: liked, activeColor: .red, action: onLike)
+                            railButton(icon: "bubble.left.fill", count: item.commentCount,
+                                       active: false, activeColor: .white, action: onComment)
+                            railButton(icon: "star.fill", count: "",
+                                       active: collected, activeColor: .yellow, action: onCollect)
+                        }
+                        .frame(width: 56)
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 36)
                 }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 36)
+                .foregroundColor(.white)
             }
-            .foregroundColor(.white)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
     }
 
-    private func railButton(icon: String, count: String) -> some View {
-        Button(action: onInteract) {
+    private func railButton(icon: String, count: String, active: Bool,
+                            activeColor: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.title2)
+                    .foregroundColor(active ? activeColor : .white)
                     .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                 if !count.isEmpty {
                     Text(count)
                         .font(.caption2.monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                 }
             }
+            .frame(width: 56)
         }
         .buttonStyle(.plain)
     }

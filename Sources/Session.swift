@@ -1,0 +1,161 @@
+import Foundation
+
+/// Login state: cookies harvested from the web login page, persisted in
+/// UserDefaults, merged into every API request on top of guest cookies.
+@MainActor
+final class Session: ObservableObject {
+    static let shared = Session()
+
+    @Published var userName: String = ""
+    @Published var isLoggedIn: Bool = false
+    private(set) var loginCookies: [String: String] = [:]
+
+    private let defaults = UserDefaults.standard
+
+    private init() {
+        if let saved = defaults.dictionary(forKey: "ks_login_cookies") as? [String: String] {
+            loginCookies = saved
+        }
+        userName = defaults.string(forKey: "ks_user_name") ?? ""
+        isLoggedIn = loginCookies.keys.contains { $0.hasSuffix("_st") }
+    }
+
+    func save(cookies: [String: String]) {
+        for (k, v) in cookies where !v.isEmpty {
+            loginCookies[k] = v
+        }
+        defaults.set(loginCookies, forKey: "ks_login_cookies")
+        isLoggedIn = loginCookies.keys.contains { $0.hasSuffix("_st") }
+    }
+
+    func setUserName(_ name: String) {
+        userName = name
+        defaults.set(name, forKey: "ks_user_name")
+        if !name.isEmpty { isLoggedIn = true }
+    }
+
+    func logout() {
+        loginCookies = [:]
+        userName = ""
+        isLoggedIn = false
+        defaults.removeObject(forKey: "ks_login_cookies")
+        defaults.removeObject(forKey: "ks_user_name")
+    }
+
+    /// Guest cookies with login cookies overlaid (login wins on conflict).
+    var cookieHeader: String {
+        var pairs: [(String, String)] = []
+        var seen = Set<String>()
+        for (k, v) in loginCookies.sorted(by: { $0.key < $1.key }) {
+            pairs.append((k, v)); seen.insert(k)
+        }
+        for part in GuestSession.shared.cookieHeader.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let name = kv[0].trimmingCharacters(in: .whitespaces)
+            if !seen.contains(name) {
+                pairs.append((name, String(kv[1])))
+            }
+        }
+        return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+    }
+}
+
+/// Generic signed POST/GET to www.kuaishou.com web APIs.
+enum KSAPI {
+    struct Response {
+        var httpStatus: Int? = nil
+        var resultCode: Int? = nil
+        var json: [String: Any] = [:]
+        var rawPreview: String = ""
+        var errorText: String? = nil
+    }
+
+    static func post(path: String, body: [String: Any]?,
+                     referer: String = "https://www.kuaishou.com/new-reco") async -> Response {
+        var bodyJSON: String? = nil
+        var bodyData: Data? = nil
+        if let body {
+            bodyData = try? JSONSerialization.data(withJSONObject: body)
+            bodyJSON = bodyData.flatMap { String(data: $0, encoding: .utf8) }
+        }
+        let sig = FalconSigner.shared.sign(path: path, query: [], bodyJSON: bodyJSON)
+        let query = "__NS_hxfalcon=\(FeedClient.axiosEncode(sig))&caver=2"
+        guard let url = URL(string: "https://www.kuaishou.com\(path)?\(query)") else {
+            return Response(errorText: "URL 构造失败")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        if let bodyData {
+            request.httpBody = bodyData
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return await send(request, referer: referer)
+    }
+
+    static func get(path: String,
+                    referer: String = "https://www.kuaishou.com/new-reco") async -> Response {
+        let sig = FalconSigner.shared.sign(path: path, query: [], bodyJSON: nil)
+        let query = "__NS_hxfalcon=\(FeedClient.axiosEncode(sig))&caver=2"
+        guard let url = URL(string: "https://www.kuaishou.com\(path)?\(query)") else {
+            return Response(errorText: "URL 构造失败")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        return await send(request, referer: referer)
+    }
+
+    private static func send(_ request: URLRequest, referer: String) async -> Response {
+        var result = Response()
+        var req = request
+        req.setValue(FeedClient.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue("https://www.kuaishou.com", forHTTPHeaderField: "Origin")
+        req.setValue(GuestSession.shared.kww, forHTTPHeaderField: "kww")
+        let cookie = await MainActor.run { Session.shared.cookieHeader }
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (data, response) = try await session.data(for: req)
+            result.httpStatus = (response as? HTTPURLResponse)?.statusCode
+            let text = String(data: data, encoding: .utf8) ?? ""
+            result.rawPreview = String(text.prefix(600))
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result.json = obj
+                result.resultCode = obj["result"] as? Int
+                if result.resultCode != 1 {
+                    let msg = (obj["error_msg"] as? String) ?? (obj["errorMsg"] as? String) ?? ""
+                    result.errorText = "result=\(result.resultCode.map(String.init) ?? "?") \(msg)"
+                }
+            } else {
+                result.errorText = "响应不是 JSON（HTTP \(result.httpStatus ?? -1)）"
+            }
+        } catch {
+            result.errorText = "网络错误：\(error.localizedDescription)"
+        }
+        return result
+    }
+
+    /// Verify login state and fetch own profile name.
+    @MainActor
+    static func refreshProfile() async -> Response {
+        let resp = await get(path: "/rest/v/profile/get")
+        if resp.resultCode == 1 {
+            let name = (resp.json["userName"] as? String) ?? ""
+            Session.shared.setUserName(name)
+        }
+        return resp
+    }
+}
