@@ -1,9 +1,10 @@
 import Foundation
 
-struct FeedItem: Identifiable {
+struct FeedItem: Identifiable, Codable {
     let id: String
     let caption: String
     let authorName: String
+    let authorId: String
     let coverURL: URL?
     let videoURL: URL?
     let likeCount: String
@@ -22,6 +23,22 @@ struct FeedResult {
     var rawPreview: String = ""
 }
 
+struct AuthorInfo: Identifiable {
+    let id: String
+    let name: String
+    let avatarURL: URL?
+    let fanCount: String
+    let followCount: String
+    let likeCount: String
+    let description: String
+    let verified: Bool
+}
+
+enum FeedChannel: String, CaseIterable {
+    case hot = "推荐"
+    case follow = "关注"
+}
+
 enum FeedClient {
     static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
 
@@ -33,68 +50,114 @@ enum FeedClient {
         return encoded.replacingOccurrences(of: "%20", with: "+")
     }
 
-    /// POST /rest/v/feed/hot. First page: empty body. Continuation: "{}".
-    static func fetchHot(continuation: Bool) async -> FeedResult {
+    /// Generic feed fetch: signed POST, parse {result, pcursor, feeds}.
+    static func fetchFeed(path: String, body: [String: Any]?,
+                          referer: String = "https://www.kuaishou.com/new-reco") async -> FeedResult {
+        let resp = await KSAPI.post(path: path, body: body, referer: referer)
         var result = FeedResult()
-        let path = "/rest/v/feed/hot"
-        let bodyJSON = continuation ? "{}" : nil
-        let sig = FalconSigner.shared.sign(path: path, query: [], bodyJSON: bodyJSON)
-        let query = "__NS_hxfalcon=\(axiosEncode(sig))&caver=2"
-        guard let url = URL(string: "https://www.kuaishou.com\(path)?\(query)") else {
-            result.errorText = "URL 构造失败"
-            return result
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 20
-        if continuation {
-            request.httpBody = Data("{}".utf8)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("zh-CN,zh;q=0.9,en;q=0.8,zh-TW;q=0.7,ja;q=0.6",
-                         forHTTPHeaderField: "Accept-Language")
-        request.setValue("https://www.kuaishou.com/new-reco", forHTTPHeaderField: "Referer")
-        request.setValue("https://www.kuaishou.com", forHTTPHeaderField: "Origin")
-        request.setValue(GuestSession.shared.kww, forHTTPHeaderField: "kww")
-        let cookie = await MainActor.run { Session.shared.cookieHeader }
-        request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
-        request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
-        request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
-
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            result.httpStatus = (response as? HTTPURLResponse)?.statusCode
-            let text = String(data: data, encoding: .utf8) ?? ""
-            result.rawPreview = String(text.prefix(600))
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                result.errorText = "响应不是 JSON（HTTP \(result.httpStatus ?? -1)）"
-                return result
-            }
-            result.resultCode = obj["result"] as? Int
-            result.pcursor = (obj["pcursor"] as? String) ?? ""
-            let feeds = obj["feeds"] as? [[String: Any]] ?? []
-            result.items = feeds.compactMap(parseItem)
-            if result.resultCode != 1 {
-                let msg = (obj["error_msg"] as? String) ?? (obj["errorMsg"] as? String) ?? ""
-                result.errorText = "result=\(result.resultCode.map(String.init) ?? "?") \(msg)"
-            }
-            return result
-        } catch {
-            result.errorText = "网络错误：\(error.localizedDescription)"
-            return result
-        }
+        result.httpStatus = resp.httpStatus
+        result.resultCode = resp.resultCode
+        result.rawPreview = resp.rawPreview
+        result.errorText = resp.errorText
+        result.pcursor = (resp.json["pcursor"] as? String)
+            ?? (resp.json["pcursor"] as? Int).map(String.init) ?? ""
+        let feeds = (resp.json["feeds"] as? [[String: Any]])
+            ?? (resp.json["photos"] as? [[String: Any]]) ?? []
+        result.items = feeds.compactMap(parseItem)
+        return result
     }
 
-    private static func parseItem(_ feed: [String: Any]) -> FeedItem? {
+    static func fetchHot(continuation: Bool) async -> FeedResult {
+        // First page: empty body. Continuation: "{}" (captured contract).
+        await fetchFeed(path: "/rest/v/feed/hot", body: continuation ? [:] : nil)
+    }
+
+    /// 关注流. Web follow page primarily uses GraphQL likeDataQuery;
+    /// the REST sibling /rest/v/feed/myfollow is tried here and the
+    /// result code is surfaced for diagnosis.
+    static func fetchFollow(pcursor: String) async -> FeedResult {
+        await fetchFeed(path: "/rest/v/feed/myfollow",
+                        body: pcursor.isEmpty ? [:] : ["pcursor": pcursor],
+                        referer: "https://www.kuaishou.com/myFollow")
+    }
+
+    static func searchFeed(keyword: String, pcursor: String) async -> FeedResult {
+        let body: [String: Any] = pcursor.isEmpty
+            ? ["keyword": keyword, "page": "search", "webPageArea": "", "pcursor": ""]
+            : ["keyword": keyword, "pcursor": pcursor, "searchSessionId": ""]
+        let referer = "https://www.kuaishou.com/search/video?searchKey="
+            + (keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
+        return await fetchFeed(path: "/rest/v/search/feed", body: body, referer: referer)
+    }
+
+    static func searchUsers(keyword: String, pcursor: String) async
+        -> (users: [AuthorInfo], pcursor: String, resultCode: Int?, errorText: String?, raw: String) {
+        let referer = "https://www.kuaishou.com/search/user?searchKey="
+            + (keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
+        let resp = await KSAPI.post(path: "/rest/v/search/user",
+                                    body: ["keyword": keyword, "pcursor": pcursor,
+                                           "searchSessionId": ""],
+                                    referer: referer)
+        let list = (resp.json["users"] as? [[String: Any]])
+            ?? (resp.json["authors"] as? [[String: Any]]) ?? []
+        return (list.compactMap(parseAuthor),
+                (resp.json["pcursor"] as? String) ?? "",
+                resp.resultCode, resp.errorText, resp.rawPreview)
+    }
+
+    /// Hot search words; endpoint is a best guess, failure is non-fatal.
+    static func hotSearchWords() async -> [String] {
+        let resp = await KSAPI.post(path: "/rest/v/search/hot", body: [:],
+                                    referer: "https://www.kuaishou.com/search")
+        let list = (resp.json["hotSearch"] as? [[String: Any]])
+            ?? (resp.json["list"] as? [[String: Any]]) ?? []
+        return list.compactMap { ($0["keyword"] as? String) ?? ($0["title"] as? String) }
+    }
+
+    static func profileFeed(userId: String, pcursor: String) async -> FeedResult {
+        await fetchFeed(path: "/rest/v/profile/feed",
+                        body: ["user_id": userId, "pcursor": pcursor, "page": "profile"],
+                        referer: "https://www.kuaishou.com/profile/\(userId)")
+    }
+
+    static func likedFeed(pcursor: String) async -> FeedResult {
+        await fetchFeed(path: "/rest/v/feed/liked",
+                        body: ["pcursor": pcursor, "page": "profile"],
+                        referer: "https://www.kuaishou.com/profile")
+    }
+
+    static func collectFeed(userId: String, pcursor: String) async -> FeedResult {
+        await fetchFeed(path: "/rest/v/collect/list",
+                        body: ["userId": userId, "pcursor": pcursor, "page": "collect"],
+                        referer: "https://www.kuaishou.com/profile")
+    }
+
+    static func parseAuthor(_ dict: [String: Any]) -> AuthorInfo? {
+        let id = (dict["eid"] as? String) ?? (dict["id"] as? String)
+            ?? (dict["userId"] as? String)
+            ?? (dict["userId"] as? Int).map(String.init) ?? ""
+        let name = (dict["name"] as? String) ?? (dict["userName"] as? String) ?? ""
+        if id.isEmpty && name.isEmpty { return nil }
+        func count(_ keys: [String]) -> String {
+            for key in keys {
+                if let s = dict[key] as? String { return s }
+                if let n = dict[key] as? Int { return String(n) }
+            }
+            return ""
+        }
+        let avatar = ((dict["headUrl"] as? String) ?? (dict["headerUrl"] as? String)
+            ?? (dict["avatar"] as? String)).flatMap(URL.init(string:))
+        return AuthorInfo(
+            id: id, name: name, avatarURL: avatar,
+            fanCount: count(["fanCount", "fansCount", "followerCount"]),
+            followCount: count(["followCount", "followingCount"]),
+            likeCount: count(["likeCount", "likedCount"]),
+            description: (dict["description"] as? String)
+                ?? (dict["userText"] as? String) ?? "",
+            verified: (dict["verified"] as? Bool) ?? false)
+    }
+
+    static func parseItem(_ feed: [String: Any]) -> FeedItem? {
         guard let photo = feed["photo"] as? [String: Any] else { return nil }
         let author = feed["author"] as? [String: Any]
         let id = (photo["id"] as? String) ?? UUID().uuidString
@@ -107,24 +170,45 @@ enum FeedClient {
            let urlStr = reps.first?["url"] as? String {
             video = URL(string: urlStr)
         }
-        let likes = (photo["likeCount"] as? String)
-            ?? (photo["likeCount"] as? Int).map(String.init) ?? ""
-        let comments = (photo["commentCount"] as? String)
-            ?? (photo["commentCount"] as? Int).map(String.init) ?? ""
-        // Avatar / collect / share keys are best guesses; UI falls back
-        // to an initial-letter avatar and hides empty counts.
+        func count(_ key: String) -> String {
+            (photo[key] as? String) ?? (photo[key] as? Int).map(String.init) ?? ""
+        }
         let avatar = ((author?["headUrl"] as? String)
             ?? (author?["headerUrl"] as? String)
             ?? (author?["avatar"] as? String)).flatMap(URL.init(string:))
-        let collects = (photo["collectCount"] as? String)
-            ?? (photo["collectCount"] as? Int).map(String.init) ?? ""
-        let shares = (photo["shareCount"] as? String)
-            ?? (photo["shareCount"] as? Int).map(String.init) ?? ""
+        let authorId = (author?["eid"] as? String) ?? (author?["id"] as? String)
+            ?? (author?["userId"] as? String) ?? ""
         return FeedItem(id: id, caption: caption,
                         authorName: (author?["name"] as? String) ?? "",
+                        authorId: authorId,
                         coverURL: cover, videoURL: video,
-                        likeCount: likes, commentCount: comments,
-                        avatarURL: avatar, collectCount: collects,
-                        shareCount: shares)
+                        likeCount: count("likeCount"),
+                        commentCount: count("commentCount"),
+                        avatarURL: avatar,
+                        collectCount: count("collectCount"),
+                        shareCount: count("shareCount"))
+    }
+}
+
+/// Local watch history (server history endpoint is offline).
+enum WatchHistory {
+    private static let key = "ks_watch_history"
+    private static let limit = 100
+
+    static func record(_ item: FeedItem) {
+        var items = load()
+        items.removeAll { $0.id == item.id }
+        items.insert(item, at: 0)
+        items = Array(items.prefix(limit))
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func load() -> [FeedItem] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let items = try? JSONDecoder().decode([FeedItem].self, from: data)
+        else { return [] }
+        return items
     }
 }

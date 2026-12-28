@@ -7,6 +7,8 @@ final class Session: ObservableObject {
     static let shared = Session()
 
     @Published var userName: String = ""
+    @Published var userId: String = ""
+    @Published var avatarURL: URL? = nil
     @Published var isLoggedIn: Bool = false
     private(set) var loginCookies: [String: String] = [:]
 
@@ -17,6 +19,8 @@ final class Session: ObservableObject {
             loginCookies = saved
         }
         userName = defaults.string(forKey: "ks_user_name") ?? ""
+        userId = defaults.string(forKey: "ks_user_id") ?? ""
+        avatarURL = defaults.string(forKey: "ks_avatar").flatMap(URL.init(string:))
         isLoggedIn = loginCookies.keys.contains { $0.hasSuffix("_st") }
     }
 
@@ -34,12 +38,24 @@ final class Session: ObservableObject {
         if !name.isEmpty { isLoggedIn = true }
     }
 
+    func setProfile(id: String, avatar: String) {
+        if !id.isEmpty { userId = id; defaults.set(id, forKey: "ks_user_id") }
+        if !avatar.isEmpty {
+            avatarURL = URL(string: avatar)
+            defaults.set(avatar, forKey: "ks_avatar")
+        }
+    }
+
     func logout() {
         loginCookies = [:]
         userName = ""
+        userId = ""
+        avatarURL = nil
         isLoggedIn = false
         defaults.removeObject(forKey: "ks_login_cookies")
         defaults.removeObject(forKey: "ks_user_name")
+        defaults.removeObject(forKey: "ks_user_id")
+        defaults.removeObject(forKey: "ks_avatar")
     }
 
     /// Guest cookies with login cookies overlaid (login wins on conflict).
@@ -155,6 +171,11 @@ enum KSAPI {
         if resp.resultCode == 1 {
             let name = (resp.json["userName"] as? String) ?? ""
             Session.shared.setUserName(name)
+            let eid = (resp.json["eid"] as? String)
+                ?? (resp.json["userDefineId"] as? String) ?? ""
+            let avatar = (resp.json["headUrl"] as? String)
+                ?? (resp.json["headerUrl"] as? String) ?? ""
+            Session.shared.setProfile(id: eid, avatar: avatar)
         }
         return resp
     }
