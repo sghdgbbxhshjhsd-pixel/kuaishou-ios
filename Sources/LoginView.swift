@@ -7,7 +7,7 @@ import WebKit
 struct LoginView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var session = Session.shared
-    @State private var status = "在页面里完成登录（扫码或短信验证码），滑块验证手动滑。登录后点右上角「完成」。"
+    @State private var status = "正在打开快手首页并唤起登录弹窗，稍等几秒。在弹窗里扫码或短信登录，滑块手动滑，登录后点右上角「完成」。若没弹窗，点页面左上角的「立即登录」。"
     @State private var checking = false
 
     var body: some View {
@@ -58,14 +58,42 @@ struct LoginWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = Self.dataStore
+        // Open the official homepage and let the page itself build the
+        // passport login URL (valid callback). Hand-building a passport
+        // URL gets blocked with 跳转地址不合法. The script polls for the
+        // 立即登录 button and clicks it to open the official login dialog.
+        let script = WKUserScript(source: Self.autoClickLoginJS,
+                                  injectionTime: .atDocumentEnd,
+                                  forMainFrameOnly: true)
+        config.userContentController.addUserScript(script)
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = FeedClient.userAgent
-        // Passport login page: QR + SMS tabs, slider captcha when risk hits.
-        if let url = URL(string: "https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.server.webday7") {
+        if let url = URL(string: "https://www.kuaishou.com/new-reco") {
             webView.load(URLRequest(url: url))
         }
         return webView
     }
+
+    private static let autoClickLoginJS = """
+    (function() {
+      if (window.__ksAutoLogin) return;
+      window.__ksAutoLogin = true;
+      var tries = 0;
+      var timer = setInterval(function() {
+        tries++;
+        if (tries > 40) { clearInterval(timer); return; }
+        var els = document.querySelectorAll('button, a, div, span');
+        for (var i = 0; i < els.length; i++) {
+          var t = (els[i].innerText || '').trim();
+          if (t === '立即登录' || t === '登录') {
+            els[i].click();
+            clearInterval(timer);
+            return;
+          }
+        }
+      }, 500);
+    })();
+    """
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
