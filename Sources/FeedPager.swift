@@ -249,7 +249,10 @@ struct FeedPagerView: View {
                     }
             )
         }
-        .onAppear { syncPlayback() }
+        .onAppear {
+            syncPlayback()
+            recordCurrent()
+        }
         .onDisappear { pool.pauseAll() }
         .onChange(of: index) { _ in
             userPaused = false
@@ -262,6 +265,10 @@ struct FeedPagerView: View {
         .onChange(of: items.count) { _ in
             if index >= items.count { index = max(0, items.count - 1) }
             syncPlayback()
+            // First loaded item counts as watched too (previously only
+            // index changes recorded, so the first video never landed
+            // in 历史).
+            recordCurrent()
         }
         .onChange(of: isActive) { active in
             if active { syncPlayback() } else { pool.pauseAll() }
@@ -271,9 +278,16 @@ struct FeedPagerView: View {
                 CommentsView(photoId: items[index].id)
                     .presentationDetents([.fraction(0.72), .large])
                     .presentationDragIndicator(.visible)
+                    .ksSheetCornerRadius()
             }
         }
         .sheet(isPresented: $showLogin) { LoginView() }
+    }
+
+    private func recordCurrent() {
+        if isActive, items.indices.contains(index) {
+            WatchHistory.record(items[index])
+        }
     }
 
     private func syncPlayback() {
@@ -434,31 +448,21 @@ struct VideoPageView: View {
                 }
                 .allowsHitTesting(false)
 
+                // DouDuo default chrome: bottom-left info block (avatar +
+                // name row, expandable caption) and a glass-capsule action
+                // rail on the right, bottom-aligned with the info block.
                 VStack(spacing: 0) {
                     Spacer()
                     HStack(alignment: .bottom, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Button(action: onAvatar) {
-                                Text("@\(item.authorName)")
-                                    .font(.system(size: 17, weight: .bold))
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(.plain)
-                            if !item.caption.isEmpty {
-                                Text(item.caption)
-                                    .font(.system(size: 15))
-                                    .lineSpacing(3)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .frame(maxWidth: max(0, geo.size.width - 104), alignment: .leading)
-                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                        infoBlock
+                            .frame(maxWidth: max(0, geo.size.width - 96),
+                                   alignment: .leading)
                         Spacer(minLength: 0)
                         actionRail
                     }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 8)
-                    .padding(.bottom, bottomInset + 16)
+                    .padding(.leading, 16)
+                    .padding(.trailing, 9)
+                    .padding(.bottom, bottomInset + 14)
                 }
                 .foregroundColor(.white)
 
@@ -476,42 +480,63 @@ struct VideoPageView: View {
         }
     }
 
-    private var actionRail: some View {
-        VStack(spacing: 20) {
-            ZStack(alignment: .bottom) {
+    /// DouDuo info(): 34 avatar with follow badge + subheadline semibold
+    /// name, expandable 1-line caption below, media shadow.
+    private var infoBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ZStack(alignment: .bottomTrailing) {
+                    Button(action: onAvatar) {
+                        AvatarView(url: item.avatarURL, name: item.authorName,
+                                   size: 34, ring: true)
+                    }
+                    .buttonStyle(.plain)
+                    Button(action: onFollow) {
+                        KSFollowMark(followed: following)
+                            .padding(6)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: 9, y: 9)
+                }
                 Button(action: onAvatar) {
-                    AvatarView(url: item.avatarURL, name: item.authorName, size: 48)
+                    Text(item.authorName.isEmpty ? "快手用户" : item.authorName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-                Button(action: onFollow) {
-                    Image(systemName: following ? "checkmark" : "plus")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 18, height: 18)
-                        .background(following ? Color.gray
-                                    : Color(red: 1.0, green: 0.19, blue: 0.33))
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(Color.white, lineWidth: 1))
-                        .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
-                }
-                .buttonStyle(.plain)
-                .offset(y: 9)
+                .padding(.leading, 4)
             }
-            .padding(.bottom, 6)
+            if !item.caption.isEmpty {
+                KSExpandableCaption(text: item.caption)
+            }
+        }
+        .mediaShadow()
+    }
 
-            railButton(icon: "heart.fill", count: item.likeCount,
-                       active: liked,
-                       activeColor: Color(red: 1.0, green: 0.19, blue: 0.33),
-                       action: onLike)
-            railButton(icon: "bubble.left.fill", count: item.commentCount,
-                       active: false, activeColor: .white, action: onComment)
-            railButton(icon: "star.fill", count: item.collectCount,
-                       active: collected,
-                       activeColor: Color(red: 1.0, green: 0.78, blue: 0.15),
-                       action: onCollect)
-            railButton(icon: "arrowshape.turn.up.right.fill", count: item.shareCount,
-                       active: false, activeColor: .white, action: onShare)
-
+    /// DouDuo actions(): glass capsule (like/comment/collect/share, line
+    /// icons, count below) + standalone glass "more" circle, group
+    /// spacing 12.
+    private var actionRail: some View {
+        VStack(spacing: KSTheme.actionGroupSpacing) {
+            KSRailCapsule(slots: [
+                KSRailSlot(id: "like",
+                           icon: liked ? "heart.fill" : "heart",
+                           text: formatCount(item.likeCount),
+                           tint: liked ? KSTheme.accent : .white,
+                           action: onLike),
+                KSRailSlot(id: "comment", icon: "ellipsis.bubble",
+                           text: formatCount(item.commentCount),
+                           action: onComment),
+                KSRailSlot(id: "collect",
+                           icon: collected ? "star.fill" : "star",
+                           text: formatCount(item.collectCount),
+                           tint: collected ? KSTheme.collectYellow : .white,
+                           action: onCollect),
+                KSRailSlot(id: "share", icon: "arrowshape.turn.up.right",
+                           text: formatCount(item.shareCount),
+                           action: onShare),
+            ])
             Menu {
                 ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
                     Button {
@@ -529,38 +554,10 @@ struct VideoPageView: View {
                     Label("作者主页", systemImage: "person.crop.circle")
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(.white)
-                    .shadow(color: .black.opacity(0.55), radius: 5, y: 1)
-                    .frame(width: 60, height: 36)
-                    .contentShape(Rectangle())
+                KSRailMoreLabel()
             }
         }
-        .frame(width: 60)
-    }
-
-    private func railButton(icon: String, count: String, active: Bool,
-                            activeColor: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundColor(active ? activeColor : .white)
-                    .shadow(color: .black.opacity(0.55), radius: 5, y: 1)
-                let text = formatCount(count)
-                if !text.isEmpty {
-                    Text(text)
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
-                }
-            }
-            .frame(width: 60)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        .mediaShadow()
     }
 }
 
@@ -614,6 +611,8 @@ struct PlayerLayerView: UIViewRepresentable {
 }
 
 /// Video grid used by author page, search results and profile lists.
+/// Cell adapted from DouDuo DYGrid.cell: 3/4 cover, bottom gradient with
+/// caption2 description (2 lines) over heart count.
 struct VideoGridView: View {
     let items: [FeedItem]
     let onTap: (Int) -> Void
@@ -626,25 +625,60 @@ struct VideoGridView: View {
         LazyVGrid(columns: columns, spacing: 2) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 Button { onTap(index) } label: {
-                    ZStack(alignment: .bottomLeading) {
-                        CachedImage(url: item.coverURL)
-                            .aspectRatio(3.0 / 4.0, contentMode: .fill)
-                            .clipped()
-                        HStack(spacing: 3) {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 10))
-                            Text(formatCount(item.likeCount))
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        }
-                        .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
-                        .padding(6)
-                    }
-                    .contentShape(Rectangle())
+                    cell(item)
                 }
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func cell(_ item: FeedItem) -> some View {
+        Color.black.opacity(0.4)
+            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+            .overlay {
+                CachedImage(url: item.coverURL)
+            }
+            .clipped()
+            .overlay(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !item.caption.isEmpty {
+                        Text(item.caption)
+                            .font(.caption2)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Label(formatCount(item.likeCount), systemImage: "heart")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.8), radius: 2)
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LinearGradient(
+                    colors: [.clear, .black.opacity(0.55)],
+                    startPoint: .top, endPoint: .bottom))
+            }
+            .clipped()
+            .contentShape(Rectangle())
+    }
+}
+
+/// Toast capsule shared by feed and pager sheet.
+struct KSToastView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.white)
+            .lineLimit(3)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.45), in: Capsule())
+            .environment(\.colorScheme, .dark)
+            .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+            .padding(.horizontal, 24)
     }
 }
 
@@ -659,38 +693,38 @@ struct PagerSheetView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             FeedPagerView(items: items, index: $index,
+                          bottomInset: 24,
                           onAuthorTap: { authorItem = $0 },
                           showToast: showToast)
             Button { dismiss() } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 38, height: 38)
-                    .background(Color.black.opacity(0.4))
-                    .clipShape(Circle())
+                Image(systemName: "chevron.backward")
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .ksGlassCircle()
             }
             .buttonStyle(.plain)
+            .mediaShadow()
             .padding(.leading, 12)
             .padding(.top, 54)
             if let toast {
                 VStack {
                     Spacer()
-                    Text(toast)
-                        .font(.system(size: 13))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(10)
-                        .padding(.bottom, 36)
+                    KSToastView(text: toast)
+                        .padding(.bottom, 48)
                 }
                 .frame(maxWidth: .infinity)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .background(Color.black)
         .ignoresSafeArea()
+        .animation(.snappy(duration: 0.25), value: toast)
         .sheet(item: $authorItem) { item in
             AuthorView(authorId: item.authorId, fallbackName: item.authorName,
                        fallbackAvatar: item.avatarURL)
+                .ksSheetCornerRadius()
         }
     }
 

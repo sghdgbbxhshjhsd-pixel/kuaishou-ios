@@ -11,6 +11,8 @@ final class ProfileListsModel: ObservableObject {
 
     @Published var items: [FeedItem] = []
     @Published var status = ""
+    @Published var rawPreview = ""
+    @Published var failed = false
     @Published var loading = false
     private var pcursor = ""
     private var loadedOnce = false
@@ -24,6 +26,8 @@ final class ProfileListsModel: ObservableObject {
             items = []
         }
         self.kind = kind
+        rawPreview = ""
+        failed = false
         if kind == .history {
             items = WatchHistory.load()
             status = "本地观看历史 \(items.count) 条"
@@ -31,16 +35,27 @@ final class ProfileListsModel: ObservableObject {
         }
         loading = true
         defer { loading = false }
+
+        // 作品/收藏 need own eid; if it is still missing, fetch identity
+        // first (GraphQL userInfoQuery) and only then give up with the
+        // diagnostic visible instead of a silent blank page.
+        if kind != .liked && Session.shared.userId.isEmpty {
+            status = "还没拿到自己的 eid，正在刷新登录信息…"
+            let resp = await KSAPI.refreshProfile()
+            if Session.shared.userId.isEmpty {
+                status = "拿不到自己的 eid，\(kind.rawValue)加载不了"
+                rawPreview = resp.rawPreview
+                failed = true
+                return
+            }
+        }
+
         let cursor = loadedOnce ? pcursor : ""
         let result: FeedResult
         switch kind {
         case .works:
-            let uid = Session.shared.userId
-            if uid.isEmpty {
-                status = "还没拿到自己的 userId，先刷新登录信息"
-                return
-            }
-            result = await FeedClient.profileFeed(userId: uid, pcursor: cursor)
+            result = await FeedClient.profileFeed(
+                userId: Session.shared.userId, pcursor: cursor)
         case .liked:
             result = await FeedClient.likedFeed(pcursor: cursor)
         case .collected:
@@ -51,7 +66,8 @@ final class ProfileListsModel: ObservableObject {
         }
         status = "\(kind.rawValue)接口 result=\(result.resultCode.map(String.init) ?? "?") · 本批 \(result.items.count) 条"
         if result.resultCode != 1 {
-            status += "｜\(result.rawPreview.prefix(160))"
+            failed = true
+            rawPreview = result.rawPreview
         }
         let existing = Set(items.map(\.id))
         items += result.items.filter { !existing.contains($0.id) }
@@ -60,52 +76,87 @@ final class ProfileListsModel: ObservableObject {
     }
 }
 
+/// 我的 page, DouDuo DYMineScreen layout: left-aligned user header,
+/// bordered action row, left-aligned segment tabs with capsule underline,
+/// 3-column grid. Per-tab result code + raw response stay visible.
 struct ProfileView: View {
     @ObservedObject private var session = Session.shared
     @StateObject private var model = ProfileListsModel()
-    @State private var kind: ProfileListsModel.ListKind = .works
+    @State private var tabIndex = 0
     @State private var pagerIndex: Int? = nil
+    @State private var profileStatus = ""
+    @State private var profileFailed = false
     let onLogin: () -> Void
+
+    private var kind: ProfileListsModel.ListKind {
+        ProfileListsModel.ListKind.allCases[tabIndex]
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
                 header
+                    .padding(.horizontal, 16)
+                    .padding(.top, 64)
+                    .padding(.bottom, 12)
+
                 if session.isLoggedIn {
-                    kindTabs
-                    Text(model.status)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.45))
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    actionRow
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.bottom, 14)
+
+                    if profileFailed {
+                        KSDiagnosticView(status: "登录信息刷新失败",
+                                         rawPreview: profileStatus,
+                                         failed: true)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                    }
+
+                    KSSegmentTabs(
+                        titles: ProfileListsModel.ListKind.allCases.map(\.rawValue),
+                        selected: $tabIndex)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+
+                    KSDiagnosticView(status: model.status,
+                                     rawPreview: model.rawPreview,
+                                     failed: model.failed)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+
                     if model.items.isEmpty && !model.loading {
-                        VStack(spacing: 10) {
-                            Image(systemName: "film.stack")
-                                .font(.system(size: 40))
-                                .foregroundColor(.white.opacity(0.25))
-                            Text("暂无内容或加载失败，看上方状态")
-                                .foregroundColor(.white.opacity(0.6))
-                            Button("重新加载") {
+                        KSEmptyState(
+                            icon: "film.stack",
+                            text: kind == .history
+                                ? "还没有观看历史，刷几条视频再来"
+                                : "暂无内容或加载失败，看上方状态",
+                            actionTitle: "重新加载") {
                                 Task { await model.load(kind: kind, reset: true) }
                             }
-                            .buttonStyle(.borderedProminent)
-                        }
-                        .padding(.vertical, 50)
                     } else {
                         VideoGridView(items: model.items) { pagerIndex = $0 }
                         if model.loading {
                             ProgressView().tint(.white).padding(.vertical, 18)
-                        } else if kind != .history {
+                        } else if kind != .history && !model.items.isEmpty {
                             Button("加载更多") {
                                 Task { await model.load(kind: kind, reset: false) }
                             }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.8))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.8))
                             .padding(.vertical, 18)
                         }
                     }
+                } else {
+                    KSEmptyState(icon: "person.crop.circle",
+                                 text: "登录后可看作品、喜欢、收藏",
+                                 actionTitle: "登录快手账号", action: onLogin)
                 }
+
+                Text("快手原型 v0.6.0 · 界面基于 DouDuo (GPL-3.0) 修改")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.3))
+                    .padding(.top, 18)
                 Spacer(minLength: 110)
             }
         }
@@ -113,12 +164,17 @@ struct ProfileView: View {
         .background(Color.black)
         .task {
             if session.isLoggedIn {
-                _ = await KSAPI.refreshProfile()
-                await model.load(kind: kind, reset: true)
+                await refreshAndLoad()
             }
         }
-        .onChange(of: kind) { newKind in
-            Task { await model.load(kind: newKind, reset: true) }
+        .onChange(of: tabIndex) { _ in
+            Task { await model.load(kind: kind, reset: true) }
+        }
+        .onChange(of: session.userId) { newId in
+            // eid arrived (login / refresh): auto-load works or collect.
+            if !newId.isEmpty && session.isLoggedIn && kind != .history {
+                Task { await model.load(kind: kind, reset: true) }
+            }
         }
         .fullScreenCover(item: Binding(
             get: { pagerIndex.map { PagerSelection(index: $0) } },
@@ -127,99 +183,47 @@ struct ProfileView: View {
         }
     }
 
-    private var header: some View {
-        VStack(spacing: 12) {
-            AvatarView(url: session.avatarURL,
-                       name: session.isLoggedIn ? session.userName : "快",
-                       size: 88)
-            Text(session.isLoggedIn
-                 ? (session.userName.isEmpty ? "已登录" : session.userName)
-                 : "未登录")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundColor(.white)
-            Text(session.isLoggedIn
-                 ? (session.userId.isEmpty ? "网页登录状态已保存"
-                    : "ID \(session.userId)")
-                 : "登录后可看关注流、喜欢、收藏")
-                .font(.system(size: 12).monospaced())
-                .foregroundColor(.white.opacity(0.5))
-                .lineLimit(1)
-                .padding(.horizontal, 24)
-
-            if session.isLoggedIn {
-                HStack(spacing: 12) {
-                    Button {
-                        Task {
-                            _ = await KSAPI.refreshProfile()
-                            await model.load(kind: kind, reset: true)
-                        }
-                    } label: {
-                        Text("刷新信息")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 22).padding(.vertical, 10)
-                            .background(Color.white.opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    Button(role: .destructive) {
-                        session.logout()
-                        LoginWebView.clearWebCookies()
-                    } label: {
-                        Text("退出登录")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(Color(red: 1.0, green: 0.4, blue: 0.4))
-                            .padding(.horizontal, 22).padding(.vertical, 10)
-                            .background(Color.white.opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else {
-                Button(action: onLogin) {
-                    Text("登录快手账号")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 36).padding(.vertical, 11)
-                        .background(Color(red: 1.0, green: 0.19, blue: 0.33))
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            Text("快手原型 v0.5.0 · 基于 DouDuo (GPL-3.0) 修改")
-                .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.3))
-                .padding(.top, 2)
-        }
-        .padding(.top, 72)
-        .padding(.bottom, 10)
+    private func refreshAndLoad() async {
+        let resp = await KSAPI.refreshProfile()
+        profileFailed = session.userId.isEmpty
+        profileStatus = resp.rawPreview
+        await model.load(kind: kind, reset: true)
     }
 
-    private var kindTabs: some View {
-        HStack(spacing: 0) {
-            ForEach(ProfileListsModel.ListKind.allCases, id: \.rawValue) { item in
-                Button { kind = item } label: {
-                    VStack(spacing: 6) {
-                        Text(item.rawValue)
-                            .font(.system(size: 16,
-                                          weight: kind == item ? .bold : .regular))
-                            .foregroundColor(kind == item
-                                             ? .white : .white.opacity(0.5))
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(kind == item
-                                  ? Color(red: 1.0, green: 0.19, blue: 0.33)
-                                  : Color.clear)
-                            .frame(width: 26, height: 3)
-                    }
+    private var header: some View {
+        KSUserHeader(
+            name: session.isLoggedIn
+                ? (session.userName.isEmpty ? "已登录" : session.userName)
+                : "未登录",
+            avatarURL: session.avatarURL,
+            subLine: session.isLoggedIn
+                ? (session.userId.isEmpty ? "eid 还没拿到，点刷新信息重试"
+                   : "ID \(session.userId)")
+                : "登录后可看关注流、喜欢、收藏",
+            stats: session.isLoggedIn
+                ? [("\(model.items.count)", kind.rawValue)]
+                : [])
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                Task { await refreshAndLoad() }
+            } label: {
+                Label("刷新信息", systemImage: "arrow.clockwise")
                     .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            }
+            Button(role: .destructive) {
+                session.logout()
+                LoginWebView.clearWebCookies()
+            } label: {
+                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                    .frame(maxWidth: .infinity)
             }
         }
-        .padding(.top, 14)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.white.opacity(0.1)).frame(height: 0.5)
-        }
+        .font(.subheadline.weight(.semibold))
+        .lineLimit(1)
+        .buttonStyle(.bordered)
+        .tint(.white)
     }
 }

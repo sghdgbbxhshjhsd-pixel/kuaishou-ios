@@ -67,6 +67,7 @@ struct AvatarView: View {
     let url: URL?
     let name: String
     var size: CGFloat = 48
+    var ring: Bool = true
 
     var body: some View {
         ZStack {
@@ -80,8 +81,11 @@ struct AvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-        .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+        .overlay {
+            if ring {
+                Circle().stroke(Color.white.opacity(0.9), lineWidth: 1)
+            }
+        }
     }
 
     private var initial: some View {
@@ -102,13 +106,6 @@ enum AppTab: Int, CaseIterable {
         }
     }
 
-    var icon: String {
-        switch self {
-        case .home: return "house.fill"
-        case .search: return "magnifyingglass"
-        case .profile: return "person.fill"
-        }
-    }
 }
 
 struct ContentView: View {
@@ -121,7 +118,7 @@ struct ContentView: View {
     @State private var toast: String? = nil
     @ObservedObject private var session = Session.shared
 
-    private let tabBarHeight: CGFloat = 52
+    private let tabBarHeight: CGFloat = 50
 
     var body: some View {
         GeometryReader { geo in
@@ -140,27 +137,29 @@ struct ContentView: View {
 
                 VStack(spacing: 0) {
                     if let toast {
-                        Text(toast)
-                            .font(.system(size: 13))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(Color.black.opacity(0.75))
-                            .cornerRadius(10)
+                        KSToastView(text: toast)
                             .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom)
+                                .combined(with: .opacity))
                     }
                     tabBar(safeBottom: geo.safeAreaInsets.bottom)
                 }
             }
             .ignoresSafeArea(.container, edges: .bottom)
+            .animation(.snappy(duration: 0.25), value: toast)
         }
         .task { await model.load(channel: .hot, reset: true) }
         .sheet(isPresented: $showLogin) { LoginView() }
         .sheet(item: $authorItem) { item in
             AuthorView(authorId: item.authorId, fallbackName: item.authorName,
                        fallbackAvatar: item.avatarURL)
+                .ksSheetCornerRadius()
         }
     }
 
+    /// DouDuo DYClassicBottomBar: text-only tabs, 17pt semibold/regular,
+    /// ink opacity 1 / 0.6, height 50, transparent over video with media
+    /// shadow; material backing on search/profile pages.
     private func tabBar(safeBottom: CGFloat) -> some View {
         HStack(spacing: 0) {
             ForEach(AppTab.allCases, id: \.rawValue) { item in
@@ -169,33 +168,36 @@ struct ContentView: View {
                         index = 0
                         Task { await model.load(channel: channel, reset: true) }
                     }
-                    tab = item
+                    withAnimation(.easeOut(duration: 0.2)) { tab = item }
                 } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 21, weight: .semibold))
-                        Text(item.title)
-                            .font(.system(size: 10, weight: tab == item ? .bold : .regular))
-                    }
-                    .foregroundColor(tab == item ? .white : .white.opacity(0.45))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: tabBarHeight)
-                    .contentShape(Rectangle())
+                    Text(item.title)
+                        .font(.system(size: 17,
+                                      weight: tab == item ? .semibold : .regular))
+                        .foregroundStyle(.white.opacity(tab == item ? 1 : 0.6))
+                        .shadow(color: .black.opacity(tab == .home ? 0.45 : 0),
+                                radius: 3, y: 1)
+                        .frame(maxWidth: .infinity, minHeight: tabBarHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
+        .padding(.horizontal, 6)
         .padding(.bottom, safeBottom)
-        .background(
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                Rectangle().fill(Color.black.opacity(0.55))
+        .background {
+            if tab != .home {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Rectangle().fill(Color.black.opacity(0.55))
+                }
+                .overlay(alignment: .top) {
+                    Rectangle().fill(Color.white.opacity(0.12))
+                        .frame(height: 0.5)
+                }
+                .environment(\.colorScheme, .dark)
+                .ignoresSafeArea(edges: .bottom)
             }
-            .overlay(alignment: .top) {
-                Rectangle().fill(Color.white.opacity(0.12)).frame(height: 0.5)
-            }
-        )
-        .environment(\.colorScheme, .dark)
+        }
     }
 
     private func homeView(size: CGSize, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
@@ -218,25 +220,29 @@ struct ContentView: View {
         .frame(width: size.width, height: size.height)
     }
 
+    /// DouDuo default top bar: headline channel tabs (bold/medium,
+    /// opacity 1 / 0.62, 16x3 capsule underline, generous hit area),
+    /// refresh at left, own avatar (我的) or login pill at right.
     private func topBar(safeTop: CGFloat) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             ZStack {
-                // 关注 / 推荐 channel switch, DouDuo-style centered tabs.
-                HStack(spacing: 30) {
+                HStack(spacing: 14) {
                     ForEach(FeedChannel.allCases.reversed(), id: \.rawValue) { item in
                         Button { switchChannel(item) } label: {
-                            VStack(spacing: 5) {
+                            VStack(spacing: 3) {
                                 Text(item.rawValue)
-                                    .font(.system(size: 17,
-                                                  weight: channel == item ? .bold : .semibold))
-                                    .foregroundColor(channel == item
-                                                     ? .white : .white.opacity(0.55))
-                                    .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(channel == item ? Color.white : Color.clear)
-                                    .frame(width: 26, height: 3)
-                                    .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                                    .font(.headline.weight(
+                                        channel == item ? .bold : .medium))
+                                    .foregroundStyle(.white.opacity(
+                                        channel == item ? 1 : 0.62))
+                                    .lineLimit(1).fixedSize()
+                                Capsule()
+                                    .fill(.white)
+                                    .frame(width: 16, height: 3)
+                                    .opacity(channel == item ? 1 : 0)
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -248,64 +254,68 @@ struct ContentView: View {
                         Task { await model.load(channel: channel, reset: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.9))
-                            .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                            .frame(width: 40, height: 40)
+                            .font(.system(size: 17, weight: .medium,
+                                          design: .rounded))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(model.loading)
                     Spacer()
                     if session.isLoggedIn {
                         Button { tab = .profile } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "person.crop.circle.fill")
-                                Text(session.userName.isEmpty ? "已登录" : session.userName)
-                                    .lineLimit(1)
-                            }
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.9))
-                            .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                            .frame(maxWidth: 110, alignment: .trailing)
+                            AvatarView(url: session.avatarURL,
+                                       name: session.userName, size: 22,
+                                       ring: false)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 12)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     } else {
                         Button("登录") { showLogin = true }
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14).padding(.vertical, 6)
-                            .background(Color(red: 1.0, green: 0.19, blue: 0.33))
-                            .clipShape(Capsule())
-                            .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 7)
+                            .background(KSTheme.accent, in: Capsule())
                     }
                 }
             }
+            .mediaShadow()
+            .frame(minHeight: 54)
+            .padding(.horizontal, 8)
+
             HStack(spacing: 6) {
                 if model.loading {
-                    ProgressView().scaleEffect(0.65).tint(.white.opacity(0.7))
+                    ProgressView().scaleEffect(0.65)
+                        .tint(.white.opacity(0.7))
                 }
                 Text(statusLine)
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.55))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
-                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                 Spacer()
             }
+            .mediaShadow()
+            .padding(.horizontal, 16)
             if let error = model.errorText {
                 Text(error)
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.45))
+                    .font(.caption2)
+                    .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                    .mediaShadow()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, safeTop + 6)
+        .padding(.top, safeTop + 2)
         .background(
-            LinearGradient(colors: [.black.opacity(0.45), .clear],
+            LinearGradient(colors: [.black.opacity(0.4), .clear],
                            startPoint: .top, endPoint: .bottom)
-                .frame(height: safeTop + 110)
+                .frame(height: safeTop + 120)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(false)
         )
@@ -344,11 +354,12 @@ struct ContentView: View {
             VStack(spacing: 16) {
                 Spacer(minLength: 140)
                 Image(systemName: "play.rectangle.on.rectangle")
-                    .font(.system(size: 48))
-                    .foregroundColor(.gray)
+                    .font(.system(size: 48, weight: .light))
+                    .foregroundStyle(.white.opacity(0.3))
                 Text(model.loading ? "加载中…"
                      : (channel == .follow ? "关注流暂无内容" : "暂无视频"))
-                    .foregroundColor(.gray)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.6))
                 if !model.rawPreview.isEmpty {
                     Text("响应原文（前 600 字）：")
                         .font(.caption.bold())

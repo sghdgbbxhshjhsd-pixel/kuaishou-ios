@@ -123,7 +123,22 @@ enum KSAPI {
         return await send(request, referer: referer)
     }
 
-    private static func send(_ request: URLRequest, referer: String) async -> Response {
+    /// Unsigned POST (GraphQL): no __NS_hxfalcon, cookies + kww still sent.
+    static func postUnsigned(path: String, body: [String: Any],
+                             referer: String) async -> Response {
+        guard let url = URL(string: "https://www.kuaishou.com\(path)") else {
+            return Response(errorText: "URL 构造失败")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return await send(request, referer: referer, expectResultCode: false)
+    }
+
+    private static func send(_ request: URLRequest, referer: String,
+                             expectResultCode: Bool = true) async -> Response {
         var result = Response()
         var req = request
         req.setValue(FeedClient.userAgent, forHTTPHeaderField: "User-Agent")
@@ -151,7 +166,7 @@ enum KSAPI {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 result.json = obj
                 result.resultCode = obj["result"] as? Int
-                if result.resultCode != 1 {
+                if expectResultCode && result.resultCode != 1 {
                     let msg = (obj["error_msg"] as? String) ?? (obj["errorMsg"] as? String) ?? ""
                     result.errorText = "result=\(result.resultCode.map(String.init) ?? "?") \(msg)"
                 }
@@ -164,19 +179,94 @@ enum KSAPI {
         return result
     }
 
-    /// Verify login state and fetch own profile name.
+    /// Depth-first search for the first non-empty string (or number)
+    /// value under any of `keys`, at any nesting level. profile/get nests
+    /// eid/headUrl below the top level, which is why top-level-only reads
+    /// left userId empty and the whole 我的 page blank.
+    static func findString(in value: Any, keys: [String]) -> String {
+        if let dict = value as? [String: Any] {
+            for key in keys {
+                if let s = dict[key] as? String, !s.isEmpty { return s }
+                if let n = dict[key] as? Int { return String(n) }
+            }
+            for child in dict.values {
+                let found = findString(in: child, keys: keys)
+                if !found.isEmpty { return found }
+            }
+        } else if let array = value as? [Any] {
+            for child in array {
+                let found = findString(in: child, keys: keys)
+                if !found.isEmpty { return found }
+            }
+        }
+        return ""
+    }
+
+    /// Fetch own identity. Primary path is the web GraphQL userInfoQuery
+    /// (unsigned; data.userInfo.{eid,name,avatar}) — /rest/v/* bodies want
+    /// the eid, and profile/get does not reliably expose it at top level.
+    /// Falls back to profile/get with recursive field search. The returned
+    /// Response carries both attempts' diagnostics when eid stays empty.
     @MainActor
     static func refreshProfile() async -> Response {
-        let resp = await get(path: "/rest/v/profile/get")
-        if resp.resultCode == 1 {
-            let name = (resp.json["userName"] as? String) ?? ""
-            Session.shared.setUserName(name)
-            let eid = (resp.json["eid"] as? String)
-                ?? (resp.json["userDefineId"] as? String) ?? ""
-            let avatar = (resp.json["headUrl"] as? String)
-                ?? (resp.json["headerUrl"] as? String) ?? ""
-            Session.shared.setProfile(id: eid, avatar: avatar)
+        var notes: [String] = []
+
+        let gql = await postUnsigned(
+            path: "/graphql",
+            body: ["operationName": "userInfoQuery",
+                   "variables": [String: Any](),
+                   "query": "query userInfoQuery {\n  userInfo {\n    id\n    name\n    avatar\n    eid\n    userId\n    __typename\n  }\n}\n"],
+            referer: "https://www.kuaishou.com/myFollow")
+        let info = ((gql.json["data"] as? [String: Any])?["userInfo"]
+                    as? [String: Any]) ?? [:]
+        var eid = (info["eid"] as? String) ?? ""
+        if eid.isEmpty {
+            eid = (info["userId"] as? String)
+                ?? (info["userId"] as? Int).map(String.init) ?? ""
         }
-        return resp
+        var name = (info["name"] as? String) ?? ""
+        var avatar = (info["avatar"] as? String) ?? ""
+        if eid.isEmpty {
+            notes.append("GraphQL userInfoQuery 没拿到 eid"
+                         + "（HTTP \(gql.httpStatus ?? -1)）：\(gql.rawPreview.prefix(300))")
+        }
+
+        var fallback: Response? = nil
+        if eid.isEmpty || name.isEmpty {
+            let resp = await get(path: "/rest/v/profile/get")
+            fallback = resp
+            if resp.resultCode == 1 {
+                if eid.isEmpty {
+                    eid = findString(in: resp.json,
+                                     keys: ["eid", "userDefineId", "userId"])
+                }
+                if name.isEmpty {
+                    name = findString(in: resp.json,
+                                      keys: ["userName", "name"])
+                }
+                if avatar.isEmpty {
+                    avatar = findString(in: resp.json,
+                                        keys: ["headUrl", "headerUrl", "avatar"])
+                }
+            }
+            if eid.isEmpty {
+                notes.append("profile/get 也没拿到 eid"
+                             + "（result=\(resp.resultCode.map(String.init) ?? "?")）："
+                             + "\(resp.rawPreview.prefix(300))")
+            }
+        }
+
+        if !name.isEmpty { Session.shared.setUserName(name) }
+        Session.shared.setProfile(id: eid, avatar: avatar)
+
+        var result = fallback ?? gql
+        if eid.isEmpty {
+            result.errorText = notes.joined(separator: "\n")
+            result.rawPreview = notes.joined(separator: "\n")
+        } else {
+            result.resultCode = 1
+            result.errorText = nil
+        }
+        return result
     }
 }
