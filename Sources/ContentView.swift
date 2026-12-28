@@ -82,9 +82,85 @@ final class PlayerPool: ObservableObject {
     }
 }
 
+// MARK: - Shared UI helpers
+
+/// "12345" -> "1.2万", "123456789" -> "1.2亿"; already-formatted
+/// strings (containing 万/亿) pass through unchanged.
+func formatCount(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+    if trimmed.isEmpty { return "" }
+    if trimmed.contains("万") || trimmed.contains("亿") { return trimmed }
+    guard let value = Int(trimmed.replacingOccurrences(of: ",", with: "")) else {
+        return trimmed
+    }
+    if value >= 100_000_000 {
+        return String(format: "%.1f亿", Double(value) / 100_000_000)
+    }
+    if value >= 10_000 {
+        return String(format: "%.1f万", Double(value) / 10_000)
+    }
+    return String(value)
+}
+
+/// Circular avatar; falls back to the author's first character.
+struct AvatarView: View {
+    let url: URL?
+    let name: String
+    var size: CGFloat = 48
+
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.white.opacity(0.18))
+            if let url {
+                AsyncImage(url: url) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    initial
+                }
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+            } else {
+                initial
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+        .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+    }
+
+    private var initial: some View {
+        Text(String(name.prefix(1)).isEmpty ? "快" : String(name.prefix(1)))
+            .font(.system(size: size * 0.42, weight: .semibold))
+            .foregroundColor(.white)
+    }
+}
+
+// MARK: - Root with bottom tab bar
+
+enum AppTab: Int, CaseIterable {
+    case home, search, profile
+
+    var title: String {
+        switch self {
+        case .home: return "首页"
+        case .search: return "搜索"
+        case .profile: return "我"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .home: return "house.fill"
+        case .search: return "magnifyingglass"
+        case .profile: return "person.fill"
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var model = FeedViewModel()
     @StateObject private var pool = PlayerPool()
+    @State private var tab: AppTab = .home
     @State private var index = 0
     @State private var dragOffset: CGFloat = 0
     @State private var userPaused = false
@@ -95,29 +171,39 @@ struct ContentView: View {
     @State private var toast: String? = nil
     @ObservedObject private var session = Session.shared
 
+    /// Height reserved at the bottom for the tab bar (excluding the
+    /// home-indicator safe area, which the bar itself absorbs).
+    private let tabBarHeight: CGFloat = 52
+
     var body: some View {
         GeometryReader { geo in
-            ZStack {
+            ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
-                if model.items.isEmpty {
-                    emptyView
-                } else {
-                    pager(height: geo.size.height)
+
+                switch tab {
+                case .home:
+                    homeView(size: geo.size, safeTop: geo.safeAreaInsets.top,
+                             safeBottom: geo.safeAreaInsets.bottom)
+                case .search:
+                    SearchPlaceholderView()
+                case .profile:
+                    ProfileView(onLogin: { showLogin = true })
                 }
+
                 VStack(spacing: 0) {
-                    statusBar
-                    Spacer()
                     if let toast {
                         Text(toast)
-                            .font(.caption)
+                            .font(.system(size: 13))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(Color.black.opacity(0.7))
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Color.black.opacity(0.75))
                             .cornerRadius(10)
-                            .padding(.bottom, 90)
+                            .padding(.bottom, 12)
                     }
+                    tabBar(safeBottom: geo.safeAreaInsets.bottom)
                 }
             }
+            .ignoresSafeArea(.container, edges: .bottom)
         }
         .task { await model.load(reset: true) }
         .onChange(of: model.items.count) { _ in
@@ -129,16 +215,171 @@ struct ContentView: View {
             syncPlayback()
             maybeLoadMore()
         }
+        .onChange(of: tab) { newTab in
+            if newTab == .home {
+                syncPlayback()
+            } else {
+                pool.pauseAll()
+            }
+        }
         .sheet(isPresented: $showLogin) { LoginView() }
         .sheet(isPresented: $showComments) {
             if model.items.indices.contains(index) {
-                NavigationView { CommentsView(photoId: model.items[index].id) }
+                CommentsView(photoId: model.items[index].id)
+                    .presentationDetents([.fraction(0.72), .large])
+                    .presentationDragIndicator(.visible)
             }
         }
     }
 
+    // MARK: Tab bar
+
+    private func tabBar(safeBottom: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(AppTab.allCases, id: \.rawValue) { item in
+                Button {
+                    if item == .home && tab == .home {
+                        // Re-tapping 首页 refreshes the feed.
+                        index = 0
+                        Task { await model.load(reset: true) }
+                    }
+                    tab = item
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 21, weight: .semibold))
+                        Text(item.title)
+                            .font(.system(size: 10, weight: tab == item ? .bold : .regular))
+                    }
+                    .foregroundColor(tab == item ? .white : .white.opacity(0.45))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: tabBarHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.bottom, safeBottom)
+        .background(
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                Rectangle().fill(Color.black.opacity(0.55))
+            }
+            .overlay(alignment: .top) {
+                Rectangle().fill(Color.white.opacity(0.12)).frame(height: 0.5)
+            }
+        )
+        .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: Home
+
+    private func homeView(size: CGSize, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            if model.items.isEmpty {
+                emptyView
+            } else {
+                pager(height: size.height, bottomInset: tabBarHeight + safeBottom)
+            }
+            topBar(safeTop: safeTop)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func topBar(safeTop: CGFloat) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                // Centered 推荐 with underline indicator.
+                VStack(spacing: 5) {
+                    Text("推荐")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.white)
+                        .frame(width: 26, height: 3)
+                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                }
+                HStack {
+                    Button {
+                        index = 0
+                        Task { await model.load(reset: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(model.loading)
+                    Spacer()
+                    if session.isLoggedIn {
+                        Button { tab = .profile } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "person.crop.circle.fill")
+                                Text(session.userName.isEmpty ? "已登录" : session.userName)
+                                    .lineLimit(1)
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                            .frame(maxWidth: 110, alignment: .trailing)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button("登录") { showLogin = true }
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(Color(red: 1.0, green: 0.19, blue: 0.33))
+                            .clipShape(Capsule())
+                            .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+                    }
+                }
+            }
+            // Corner status: small, dim, but still readable for diagnosis.
+            HStack(spacing: 6) {
+                if model.loading {
+                    ProgressView().scaleEffect(0.65).tint(.white.opacity(0.7))
+                }
+                Text(statusLine)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                Spacer()
+            }
+            if let error = model.errorText {
+                Text(error)
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.45))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, safeTop + 6)
+        .background(
+            LinearGradient(colors: [.black.opacity(0.45), .clear],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: safeTop + 110)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private var statusLine: String {
+        var line = model.statusText
+        if !model.items.isEmpty {
+            line += " · \(index + 1)/\(model.items.count)"
+        }
+        return line
+    }
+
     private func syncPlayback() {
-        guard model.items.indices.contains(index) else { return }
+        guard tab == .home, model.items.indices.contains(index) else { return }
         pool.prepare(items: model.items, around: index)
         if userPaused {
             pool.pauseAll()
@@ -193,7 +434,7 @@ struct ContentView: View {
 
     // MARK: - Pager
 
-    private func pager(height: CGFloat) -> some View {
+    private func pager(height: CGFloat, bottomInset: CGFloat) -> some View {
         ZStack {
             ForEach([index - 1, index, index + 1].filter { model.items.indices.contains($0) },
                     id: \.self) { i in
@@ -203,9 +444,12 @@ struct ContentView: View {
                               userPaused: userPaused,
                               liked: likedIds.contains(model.items[i].id),
                               collected: collectedIds.contains(model.items[i].id),
+                              bottomInset: bottomInset,
                               onLike: { Task { await toggleLike(model.items[i]) } },
                               onCollect: { Task { await toggleCollect(model.items[i]) } },
-                              onComment: { showComments = true })
+                              onComment: { showComments = true },
+                              onShare: { showToast("分享功能还没接，先占个位") },
+                              onFollow: { showToast("关注功能还没接，先占个位") })
                     .frame(height: height)
                     .offset(y: CGFloat(i - index) * height + dragOffset)
             }
@@ -250,56 +494,12 @@ struct ContentView: View {
         )
     }
 
-    // MARK: - Status bar / empty state
-
-    private var statusBar: some View {
-        HStack(spacing: 8) {
-            if model.loading { ProgressView().scaleEffect(0.8).tint(.white) }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.statusText)
-                    .font(.caption2.monospacedDigit())
-                if let error = model.errorText {
-                    Text(error).font(.caption2).foregroundColor(.red)
-                }
-            }
-            Spacer()
-            if !model.items.isEmpty {
-                Text("\(index + 1)/\(model.items.count)")
-                    .font(.caption2.monospacedDigit())
-            }
-            Button {
-                index = 0
-                Task { await model.load(reset: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .disabled(model.loading)
-            if session.isLoggedIn {
-                Menu {
-                    Button("退出登录", role: .destructive) {
-                        session.logout()
-                        LoginWebView.clearWebCookies()
-                    }
-                } label: {
-                    Label(session.userName.isEmpty ? "已登录" : session.userName,
-                          systemImage: "person.crop.circle.fill")
-                        .font(.caption2)
-                }
-            } else {
-                Button("登录") { showLogin = true }
-                    .font(.caption2.bold())
-            }
-        }
-        .foregroundColor(.white.opacity(0.85))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.35))
-    }
+    // MARK: - Empty state
 
     private var emptyView: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Spacer(minLength: 80)
+                Spacer(minLength: 120)
                 Image(systemName: "play.rectangle.on.rectangle")
                     .font(.system(size: 48))
                     .foregroundColor(.gray)
@@ -324,7 +524,100 @@ struct ContentView: View {
                 .disabled(model.loading)
             }
             .padding()
+            .padding(.bottom, tabBarHeight + 24)
         }
+    }
+}
+
+// MARK: - Search / Profile placeholders
+
+struct SearchPlaceholderView: View {
+    var body: some View {
+        VStack(spacing: 18) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.white.opacity(0.5))
+                Text("搜索视频、用户")
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer()
+            }
+            .font(.system(size: 15))
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            .background(Color.white.opacity(0.1))
+            .clipShape(Capsule())
+            .padding(.horizontal, 16)
+            .padding(.top, 64)
+
+            Spacer()
+            Image(systemName: "magnifyingglass.circle")
+                .font(.system(size: 52))
+                .foregroundColor(.white.opacity(0.25))
+            Text("搜索还没接接口")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.white.opacity(0.8))
+            Text("先占个位，接口通了再填内容")
+                .font(.system(size: 13))
+                .foregroundColor(.white.opacity(0.45))
+            Spacer()
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+    }
+}
+
+struct ProfileView: View {
+    @ObservedObject private var session = Session.shared
+    let onLogin: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 14) {
+                AvatarView(url: nil,
+                           name: session.isLoggedIn ? session.userName : "快",
+                           size: 84)
+                Text(session.isLoggedIn
+                     ? (session.userName.isEmpty ? "已登录" : session.userName)
+                     : "未登录")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(.white)
+                Text(session.isLoggedIn ? "网页登录状态已保存" : "登录后可点赞、收藏、发评论")
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.5))
+
+                if session.isLoggedIn {
+                    Button(role: .destructive) {
+                        session.logout()
+                        LoginWebView.clearWebCookies()
+                    } label: {
+                        Text("退出登录")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.4, blue: 0.4))
+                            .padding(.horizontal, 36).padding(.vertical, 11)
+                            .background(Color.white.opacity(0.1))
+                            .clipShape(Capsule())
+                    }
+                } else {
+                    Button(action: onLogin) {
+                        Text("登录快手账号")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 36).padding(.vertical, 11)
+                            .background(Color(red: 1.0, green: 0.19, blue: 0.33))
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+            .padding(.top, 110)
+
+            Spacer()
+            Text("快手原型 v0.4.0")
+                .font(.system(size: 12))
+                .foregroundColor(.white.opacity(0.35))
+                .padding(.bottom, 90)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
     }
 }
 
@@ -337,9 +630,12 @@ struct VideoPageView: View {
     let userPaused: Bool
     let liked: Bool
     let collected: Bool
+    let bottomInset: CGFloat
     let onLike: () -> Void
     let onCollect: () -> Void
     let onComment: () -> Void
+    let onShare: () -> Void
+    let onFollow: () -> Void
 
     var body: some View {
         GeometryReader { geo in
@@ -369,49 +665,96 @@ struct VideoPageView: View {
                 }
 
                 if isCurrent && userPaused {
-                    Image(systemName: "play.circle.fill")
-                        .font(.system(size: 72))
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 56))
                         .foregroundColor(.white.opacity(0.85))
-                        .shadow(radius: 8)
+                        .shadow(color: .black.opacity(0.5), radius: 10, y: 2)
                 }
 
-                // Bottom overlay: caption left (width-capped), action rail
-                // right with safe trailing inset.
-                VStack {
+                // Bottom gradient scrim for caption/rail readability.
+                VStack(spacing: 0) {
                     Spacer()
-                    HStack(alignment: .bottom, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.35), .black.opacity(0.65)],
+                        startPoint: .top, endPoint: .bottom)
+                        .frame(height: 280)
+                }
+                .allowsHitTesting(false)
+
+                // Bottom overlay: caption left (width-capped), action rail
+                // right, both clear of the tab bar.
+                VStack(spacing: 0) {
+                    Spacer()
+                    HStack(alignment: .bottom, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 7) {
                             Text("@\(item.authorName)")
-                                .font(.headline)
+                                .font(.system(size: 17, weight: .bold))
                                 .lineLimit(1)
                             if !item.caption.isEmpty {
                                 Text(item.caption)
-                                    .font(.subheadline)
-                                    .lineLimit(3)
+                                    .font(.system(size: 15))
+                                    .lineSpacing(3)
+                                    .lineLimit(2)
                             }
                         }
-                        .frame(maxWidth: max(0, geo.size.width - 110), alignment: .leading)
+                        .frame(maxWidth: max(0, geo.size.width - 104), alignment: .leading)
                         .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                         Spacer(minLength: 0)
-                        VStack(spacing: 22) {
-                            railButton(icon: "heart.fill", count: item.likeCount,
-                                       active: liked, activeColor: .red, action: onLike)
-                            railButton(icon: "bubble.left.fill", count: item.commentCount,
-                                       active: false, activeColor: .white, action: onComment)
-                            railButton(icon: "star.fill", count: "",
-                                       active: collected, activeColor: .yellow, action: onCollect)
-                        }
-                        .frame(width: 56)
+                        actionRail
                     }
                     .padding(.leading, 14)
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 36)
+                    .padding(.trailing, 8)
+                    .padding(.bottom, bottomInset + 16)
                 }
                 .foregroundColor(.white)
+
+                // Thin playback progress line just above the tab bar.
+                if isCurrent, let player {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        PlaybackProgressBar(player: player)
+                            .padding(.bottom, bottomInset)
+                    }
+                    .allowsHitTesting(false)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
+    }
+
+    private var actionRail: some View {
+        VStack(spacing: 20) {
+            // Author avatar with red follow badge overlapping the bottom.
+            ZStack(alignment: .bottom) {
+                AvatarView(url: item.avatarURL, name: item.authorName, size: 48)
+                Button(action: onFollow) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 18, height: 18)
+                        .background(Color(red: 1.0, green: 0.19, blue: 0.33))
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                        .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                }
+                .buttonStyle(.plain)
+                .offset(y: 9)
+            }
+            .padding(.bottom, 6)
+
+            railButton(icon: "heart.fill", count: item.likeCount,
+                       active: liked, activeColor: Color(red: 1.0, green: 0.19, blue: 0.33),
+                       action: onLike)
+            railButton(icon: "bubble.left.fill", count: item.commentCount,
+                       active: false, activeColor: .white, action: onComment)
+            railButton(icon: "star.fill", count: item.collectCount,
+                       active: collected, activeColor: Color(red: 1.0, green: 0.78, blue: 0.15),
+                       action: onCollect)
+            railButton(icon: "arrowshape.turn.up.right.fill", count: item.shareCount,
+                       active: false, activeColor: .white, action: onShare)
+        }
+        .frame(width: 60)
     }
 
     private func railButton(icon: String, count: String, active: Bool,
@@ -419,20 +762,50 @@ struct VideoPageView: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.title2)
+                    .font(.system(size: 30, weight: .semibold))
                     .foregroundColor(active ? activeColor : .white)
-                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
-                if !count.isEmpty {
-                    Text(count)
-                        .font(.caption2.monospacedDigit())
+                    .shadow(color: .black.opacity(0.55), radius: 5, y: 1)
+                let text = formatCount(count)
+                if !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                 }
             }
-            .frame(width: 56)
+            .frame(width: 60)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// 2pt progress line tracking the player's current time.
+struct PlaybackProgressBar: View {
+    let player: AVPlayer
+    @State private var progress: Double = 0
+    private let timer = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.white.opacity(0.22))
+                Rectangle().fill(Color.white.opacity(0.9))
+                    .frame(width: geo.size.width * CGFloat(min(max(progress, 0), 1)))
+            }
+        }
+        .frame(height: 2)
+        .onReceive(timer) { _ in
+            guard let item = player.currentItem else { progress = 0; return }
+            let duration = item.duration.seconds
+            let current = player.currentTime().seconds
+            if duration.isFinite, duration > 0, current.isFinite {
+                progress = current / duration
+            } else {
+                progress = 0
+            }
+        }
     }
 }
 

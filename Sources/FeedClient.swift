@@ -8,6 +8,9 @@ struct FeedItem: Identifiable {
     let videoURL: URL?
     let likeCount: String
     let commentCount: String
+    let avatarURL: URL?
+    let collectCount: String
+    let shareCount: String
 }
 
 struct FeedResult {
@@ -108,9 +111,20 @@ enum FeedClient {
             ?? (photo["likeCount"] as? Int).map(String.init) ?? ""
         let comments = (photo["commentCount"] as? String)
             ?? (photo["commentCount"] as? Int).map(String.init) ?? ""
+        // Avatar / collect / share keys are best guesses; UI falls back
+        // to an initial-letter avatar and hides empty counts.
+        let avatar = ((author?["headUrl"] as? String)
+            ?? (author?["headerUrl"] as? String)
+            ?? (author?["avatar"] as? String)).flatMap(URL.init(string:))
+        let collects = (photo["collectCount"] as? String)
+            ?? (photo["collectCount"] as? Int).map(String.init) ?? ""
+        let shares = (photo["shareCount"] as? String)
+            ?? (photo["shareCount"] as? Int).map(String.init) ?? ""
         return FeedItem(id: id, caption: caption,
                         authorName: (author?["name"] as? String) ?? "",
                         coverURL: cover, videoURL: video,
-                        likeCount: likes, commentCount: comments)
+                        likeCount: likes, commentCount: comments,
+                        avatarURL: avatar, collectCount: collects,
+                        shareCount: shares)
     }
 }

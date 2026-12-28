@@ -91,6 +91,7 @@ struct CommentsView: View {
     @ObservedObject private var session = Session.shared
     @State private var draft = ""
     @State private var showLogin = false
+    @Environment(\.dismiss) private var dismiss
 
     init(photoId: String) {
         _model = StateObject(wrappedValue: CommentsViewModel(photoId: photoId))
@@ -98,36 +99,106 @@ struct CommentsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text(model.status)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            List(model.comments) { comment in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(comment.authorName).font(.subheadline.bold())
-                        Spacer()
-                        Text(comment.timeText).font(.caption2).foregroundColor(.secondary)
-                    }
-                    Text(comment.content).font(.subheadline)
-                    if !comment.likeCount.isEmpty {
-                        Label(comment.likeCount, systemImage: "heart")
-                            .font(.caption2).foregroundColor(.secondary)
+            // Drawer header: title centered, close button right.
+            ZStack {
+                VStack(spacing: 2) {
+                    Text("评论")
+                        .font(.system(size: 15, weight: .bold))
+                    if !model.comments.isEmpty {
+                        Text("\(model.comments.count) 条")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
                     }
                 }
-                .padding(.vertical, 2)
+                HStack {
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.07))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 10)
+
+            Text(model.status)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            List(model.comments) { comment in
+                HStack(alignment: .top, spacing: 10) {
+                    ZStack {
+                        Circle().fill(Color.primary.opacity(0.08))
+                        Text(String(comment.authorName.prefix(1)).isEmpty
+                             ? "快" : String(comment.authorName.prefix(1)))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(width: 34, height: 34)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(comment.authorName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Text(comment.timeText)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary.opacity(0.7))
+                        }
+                        Text(comment.content)
+                            .font(.system(size: 15))
+                            .lineSpacing(2)
+                    }
+                    Spacer(minLength: 4)
+                    if !comment.likeCount.isEmpty {
+                        VStack(spacing: 2) {
+                            Image(systemName: "heart")
+                                .font(.system(size: 14))
+                            Text(formatCount(comment.likeCount))
+                                .font(.system(size: 11).monospacedDigit())
+                        }
+                        .foregroundColor(.secondary)
+                        .frame(width: 40)
+                    }
+                }
+                .padding(.vertical, 4)
+                .listRowSeparator(.hidden)
             }
             .listStyle(.plain)
             .overlay {
                 if model.comments.isEmpty && !model.loading {
-                    Text("暂无评论或加载失败，看上方状态").foregroundColor(.secondary)
+                    VStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 36))
+                            .foregroundColor(.secondary.opacity(0.5))
+                        Text("暂无评论或加载失败，看上方状态")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
-            HStack(spacing: 8) {
+
+            Divider()
+
+            HStack(spacing: 10) {
                 TextField(session.isLoggedIn ? "说点什么…" : "登录后发表评论", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                Button(model.posting ? "发送中" : "发送") {
+                    .font(.system(size: 15))
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
+                Button {
                     if !session.isLoggedIn {
                         showLogin = true
                     } else {
@@ -138,13 +209,22 @@ struct CommentsView: View {
                             }
                         }
                     }
+                } label: {
+                    Text(model.posting ? "发送中" : "发送")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color(red: 1.0, green: 0.19, blue: 0.33)
+                            .opacity(model.posting ? 0.5 : 1))
+                        .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
                 .disabled(model.posting)
             }
-            .padding(10)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
-        .navigationTitle("评论")
-        .navigationBarTitleDisplayMode(.inline)
+        .background(Color(.systemBackground))
         .task { await model.load(reset: true) }
         .refreshable { await model.load(reset: true) }
         .sheet(isPresented: $showLogin) { LoginView() }
