@@ -7,6 +7,7 @@ struct FeedItem: Identifiable {
     let coverURL: URL?
     let videoURL: URL?
     let likeCount: String
+    let commentCount: String
 }
 
 struct FeedResult {
@@ -104,8 +105,11 @@ enum FeedClient {
         }
         let likes = (photo["likeCount"] as? String)
             ?? (photo["likeCount"] as? Int).map(String.init) ?? ""
+        let comments = (photo["commentCount"] as? String)
+            ?? (photo["commentCount"] as? Int).map(String.init) ?? ""
         return FeedItem(id: id, caption: caption,
                         authorName: (author?["name"] as? String) ?? "",
-                        coverURL: cover, videoURL: video, likeCount: likes)
+                        coverURL: cover, videoURL: video,
+                        likeCount: likes, commentCount: comments)
     }
 }
