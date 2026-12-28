@@ -78,7 +78,7 @@ struct SearchView: View {
                         .fixedSize()
                     TextField("", text: $text,
                               prompt: Text("搜索视频、用户")
-                                  .foregroundStyle(.white.opacity(0.45)))
+                                  .foregroundColor(.white.opacity(0.45)))
                         .font(.body)
                         .foregroundStyle(.white)
                         .submitLabel(.search)
