@@ -17,7 +17,10 @@ final class FeedViewModel: ObservableObject {
         if channel != self.channel || reset {
             pcursor = ""
             loadedOnce = false
-            items = []
+            // Instant-open: show last cached hot feed while refreshing.
+            items = (channel == .hot && reset)
+                ? FeedCache.load().filter { !BlockedTags.isBlocked($0) }
+                : []
         }
         self.channel = channel
         loading = true
@@ -37,8 +40,14 @@ final class FeedViewModel: ObservableObject {
         }
         errorText = result.errorText
         rawPreview = result.rawPreview
-        let existing = Set(items.map(\.id))
-        items += result.items.filter { !existing.contains($0.id) }
+        let fresh = result.items.filter { !BlockedTags.isBlocked($0) }
+        if reset && result.resultCode == 1 && !fresh.isEmpty {
+            items = fresh
+            if channel == .hot { FeedCache.save(fresh) }
+        } else {
+            let existing = Set(items.map(\.id))
+            items += fresh.filter { !existing.contains($0.id) }
+        }
         pcursor = result.pcursor
         if result.resultCode == 1 { loadedOnce = true }
     }
@@ -96,12 +105,14 @@ struct AvatarView: View {
 }
 
 enum AppTab: Int, CaseIterable {
-    case home, search, profile
+    case home, live, search, messages, profile
 
     var title: String {
         switch self {
         case .home: return "首页"
+        case .live: return "直播"
         case .search: return "搜索"
+        case .messages: return "消息"
         case .profile: return "我"
         }
     }
@@ -129,8 +140,12 @@ struct ContentView: View {
                 case .home:
                     homeView(size: geo.size, safeTop: geo.safeAreaInsets.top,
                              safeBottom: geo.safeAreaInsets.bottom)
+                case .live:
+                    LiveView(onLogin: { showLogin = true })
                 case .search:
                     SearchView()
+                case .messages:
+                    MessagesView(onLogin: { showLogin = true })
                 case .profile:
                     ProfileView(onLogin: { showLogin = true })
                 }

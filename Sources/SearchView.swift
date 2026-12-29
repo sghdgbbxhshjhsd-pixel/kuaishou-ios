@@ -11,6 +11,7 @@ final class SearchViewModel: ObservableObject {
     @Published var loading = false
     private var videoCursor = ""
     private var userCursor = ""
+    private var searchSessionId = ""
     private(set) var keyword = ""
 
     func loadHot() async {
@@ -34,6 +35,7 @@ final class SearchViewModel: ObservableObject {
         let users = await userResult
         self.videos = videos.items
         videoCursor = videos.pcursor
+        searchSessionId = videos.searchSessionId
         self.users = users.users
         userCursor = users.pcursor
         status = "视频 result=\(videos.resultCode.map(String.init) ?? "?") \(videos.items.count) 条"
@@ -47,7 +49,11 @@ final class SearchViewModel: ObservableObject {
         loading = true
         defer { loading = false }
         let result = await FeedClient.searchFeed(
-            keyword: keyword, pcursor: videoCursor.isEmpty ? "1" : videoCursor)
+            keyword: keyword, pcursor: videoCursor.isEmpty ? "1" : videoCursor,
+            searchSessionId: searchSessionId)
+        if !result.searchSessionId.isEmpty {
+            searchSessionId = result.searchSessionId
+        }
         let existing = Set(videos.map(\.id))
         videos += result.items.filter { !existing.contains($0.id) }
         videoCursor = result.pcursor

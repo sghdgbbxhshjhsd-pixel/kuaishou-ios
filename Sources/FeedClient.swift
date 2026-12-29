@@ -12,6 +12,36 @@ struct FeedItem: Identifiable, Codable {
     let avatarURL: URL?
     let collectCount: String
     let shareCount: String
+    var imageURLs: [URL] = []
+    var isAtlas: Bool { !imageURLs.isEmpty }
+
+    init(id: String, caption: String, authorName: String, authorId: String,
+         coverURL: URL?, videoURL: URL?, likeCount: String,
+         commentCount: String, avatarURL: URL?, collectCount: String,
+         shareCount: String, imageURLs: [URL] = []) {
+        self.id = id; self.caption = caption; self.authorName = authorName
+        self.authorId = authorId; self.coverURL = coverURL
+        self.videoURL = videoURL; self.likeCount = likeCount
+        self.commentCount = commentCount; self.avatarURL = avatarURL
+        self.collectCount = collectCount; self.shareCount = shareCount
+        self.imageURLs = imageURLs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
+        authorName = try c.decodeIfPresent(String.self, forKey: .authorName) ?? ""
+        authorId = try c.decodeIfPresent(String.self, forKey: .authorId) ?? ""
+        coverURL = try c.decodeIfPresent(URL.self, forKey: .coverURL)
+        videoURL = try c.decodeIfPresent(URL.self, forKey: .videoURL)
+        likeCount = try c.decodeIfPresent(String.self, forKey: .likeCount) ?? ""
+        commentCount = try c.decodeIfPresent(String.self, forKey: .commentCount) ?? ""
+        avatarURL = try c.decodeIfPresent(URL.self, forKey: .avatarURL)
+        collectCount = try c.decodeIfPresent(String.self, forKey: .collectCount) ?? ""
+        shareCount = try c.decodeIfPresent(String.self, forKey: .shareCount) ?? ""
+        imageURLs = try c.decodeIfPresent([URL].self, forKey: .imageURLs) ?? []
+    }
 }
 
 struct FeedResult {
@@ -21,6 +51,7 @@ struct FeedResult {
     var httpStatus: Int? = nil
     var errorText: String? = nil
     var rawPreview: String = ""
+    var searchSessionId: String = ""
 }
 
 struct AuthorInfo: Identifiable {
@@ -59,6 +90,7 @@ enum FeedClient {
         result.resultCode = resp.resultCode
         result.rawPreview = resp.rawPreview
         result.errorText = resp.errorText
+        result.searchSessionId = (resp.json["searchSessionId"] as? String) ?? ""
         result.pcursor = (resp.json["pcursor"] as? String)
             ?? (resp.json["pcursor"] as? Int).map(String.init) ?? ""
         let feeds = (resp.json["feeds"] as? [[String: Any]])
@@ -81,22 +113,27 @@ enum FeedClient {
                         referer: "https://www.kuaishou.com/myFollow")
     }
 
-    static func searchFeed(keyword: String, pcursor: String) async -> FeedResult {
+    static func searchFeed(keyword: String, pcursor: String,
+                           searchSessionId: String = "") async -> FeedResult {
         let body: [String: Any] = pcursor.isEmpty
             ? ["keyword": keyword, "page": "search", "webPageArea": "", "pcursor": ""]
-            : ["keyword": keyword, "pcursor": pcursor, "searchSessionId": ""]
+            : ["keyword": keyword, "pcursor": pcursor,
+               "searchSessionId": searchSessionId]
         let referer = "https://www.kuaishou.com/search/video?searchKey="
             + (keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
         return await fetchFeed(path: "/rest/v/search/feed", body: body, referer: referer)
     }
 
-    static func searchUsers(keyword: String, pcursor: String) async
+    static func searchUsers(keyword: String, pcursor: String,
+                            searchSessionId: String = "") async
         -> (users: [AuthorInfo], pcursor: String, resultCode: Int?, errorText: String?, raw: String) {
-        let referer = "https://www.kuaishou.com/search/user?searchKey="
+        // Captured contract: search/user is fired from the search/video
+        // page, so its Referer is search/video, not search/user.
+        let referer = "https://www.kuaishou.com/search/video?searchKey="
             + (keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
         let resp = await KSAPI.post(path: "/rest/v/search/user",
                                     body: ["keyword": keyword, "pcursor": pcursor,
-                                           "searchSessionId": ""],
+                                           "searchSessionId": searchSessionId],
                                     referer: referer)
         let list = (resp.json["users"] as? [[String: Any]])
             ?? (resp.json["authors"] as? [[String: Any]]) ?? []
@@ -120,16 +157,18 @@ enum FeedClient {
                         referer: "https://www.kuaishou.com/profile/\(userId)")
     }
 
-    static func likedFeed(pcursor: String) async -> FeedResult {
+    static func likedFeed(pcursor: String, userId: String = "") async -> FeedResult {
         await fetchFeed(path: "/rest/v/feed/liked",
                         body: ["pcursor": pcursor, "page": "profile"],
-                        referer: "https://www.kuaishou.com/profile")
+                        referer: userId.isEmpty
+                            ? "https://www.kuaishou.com/profile"
+                            : "https://www.kuaishou.com/profile/\(userId)")
     }
 
     static func collectFeed(userId: String, pcursor: String) async -> FeedResult {
         await fetchFeed(path: "/rest/v/collect/list",
                         body: ["userId": userId, "pcursor": pcursor, "page": "collect"],
-                        referer: "https://www.kuaishou.com/profile")
+                        referer: "https://www.kuaishou.com/profile/\(userId)")
     }
 
     static func parseAuthor(_ dict: [String: Any]) -> AuthorInfo? {
@@ -178,15 +217,35 @@ enum FeedClient {
             ?? (author?["avatar"] as? String)).flatMap(URL.init(string:))
         let authorId = (author?["eid"] as? String) ?? (author?["id"] as? String)
             ?? (author?["userId"] as? String) ?? ""
+        // Atlas (image set): photo.atlas {cdn, list[]}; photoType is
+        // not a discriminator. Comment count on feed/hot lives in the
+        // top-level comment.us_c, not photo.commentCount.
+        var images: [URL] = []
+        if let atlas = photo["atlas"] as? [String: Any],
+           let list = atlas["list"] as? [String] {
+            let cdn = (atlas["cdn"] as? String)
+                ?? (atlas["cdn"] as? [String])?.first ?? ""
+            images = list.compactMap { path in
+                if path.hasPrefix("http") { return URL(string: path) }
+                return cdn.isEmpty ? nil : URL(string: "https://\(cdn)\(path)")
+            }
+        }
+        var commentCount = count("commentCount")
+        if commentCount.isEmpty,
+           let comment = feed["comment"] as? [String: Any] {
+            commentCount = (comment["us_c"] as? String)
+                ?? (comment["us_c"] as? Int).map(String.init) ?? ""
+        }
         return FeedItem(id: id, caption: caption,
                         authorName: (author?["name"] as? String) ?? "",
                         authorId: authorId,
                         coverURL: cover, videoURL: video,
                         likeCount: count("likeCount"),
-                        commentCount: count("commentCount"),
+                        commentCount: commentCount,
                         avatarURL: avatar,
                         collectCount: count("collectCount"),
-                        shareCount: count("shareCount"))
+                        shareCount: count("shareCount"),
+                        imageURLs: images)
     }
 }
 

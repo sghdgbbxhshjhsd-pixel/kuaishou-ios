@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CommentItem: Identifiable {
     let id: String
+    let authorId: String
     let authorName: String
     let avatarURL: URL?
     let content: String
@@ -49,13 +50,21 @@ final class CommentsViewModel: ObservableObject {
         }
     }
 
-    func post(content: String) async -> Bool {
+    func post(content: String, replyTo: CommentItem? = nil) async -> Bool {
         posting = true
         defer { posting = false }
         // Endpoint path is a best guess (not in reference material);
         // result code is surfaced so a miss is diagnosable from a screenshot.
+        var body: [String: Any] = ["photoId": photoId, "content": content]
+        if let replyTo {
+            body["replyToCommentId"] = replyTo.id
+            body["rootCommentId"] = replyTo.id
+            if !replyTo.authorId.isEmpty {
+                body["replyToUserId"] = replyTo.authorId
+            }
+        }
         let resp = await KSAPI.post(path: "/rest/v/photo/comment/add",
-                                    body: ["photoId": photoId, "content": content])
+                                    body: body)
         if resp.resultCode == 1 {
             status = "评论发表成功 result=1"
             await load(reset: true)
@@ -84,8 +93,12 @@ final class CommentsViewModel: ObservableObject {
         }
         let avatar = ((author?["headUrl"] as? String)
             ?? (author?["headerUrl"] as? String)
-            ?? (author?["avatar"] as? String)).flatMap(URL.init(string:))
-        return CommentItem(id: id, authorName: name, avatarURL: avatar,
+            ?? (author?["avatar"] as? String)
+            ?? (dict["headurl"] as? String)).flatMap(URL.init(string:))
+        let authorId = (dict["authorId"] as? String)
+            ?? (author?["eid"] as? String) ?? (author?["id"] as? String) ?? ""
+        return CommentItem(id: id, authorId: authorId,
+                           authorName: name, avatarURL: avatar,
                            content: content,
                            likeCount: likes, timeText: timeText)
     }
@@ -101,6 +114,9 @@ struct CommentsView: View {
     @ObservedObject private var session = Session.shared
     @State private var draft = ""
     @State private var showLogin = false
+    @State private var replyTo: CommentItem? = nil
+    @State private var showEmoji = false
+    @FocusState private var inputFocused: Bool
     @Environment(\.dismiss) private var dismiss
 
     init(photoId: String) {
@@ -170,12 +186,47 @@ struct CommentsView: View {
 
             Divider().overlay(Color.white.opacity(0.1))
 
+            if let replyTo {
+                HStack(spacing: 6) {
+                    Text("回复 @\(replyTo.authorName)：\(replyTo.content)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                    Spacer()
+                    Button { self.replyTo = nil } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+
+            if showEmoji {
+                emojiPanel
+            }
+
             HStack(spacing: 10) {
+                Button {
+                    showEmoji.toggle()
+                    if showEmoji { inputFocused = false }
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 36, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 AvatarView(url: session.avatarURL,
                            name: session.userName.isEmpty ? "快" : session.userName,
                            size: 32, ring: false)
-                TextField(session.isLoggedIn ? "说点什么…" : "登录后发表评论",
+                TextField(replyTo == nil
+                            ? (session.isLoggedIn ? "说点什么…" : "登录后发表评论")
+                            : "回复 @\(replyTo!.authorName)…",
                           text: $draft)
+                    .focused($inputFocused)
                     .font(.subheadline)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -188,7 +239,11 @@ struct CommentsView: View {
                         let text = draft.trimmingCharacters(in: .whitespaces)
                         if !text.isEmpty {
                             Task {
-                                if await model.post(content: text) { draft = "" }
+                                if await model.post(content: text,
+                                                    replyTo: replyTo) {
+                                    draft = ""
+                                    replyTo = nil
+                                }
                             }
                         }
                     }
@@ -251,5 +306,29 @@ struct CommentsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
+        .onTapGesture {
+            replyTo = comment
+            inputFocused = true
+        }
+    }
+
+    private var emojiPanel: some View {
+        let emojis = ["😀","😂","🤣","😍","😘","😎","🤔","😴","😭","😱",
+                      "👍","👏","🙏","💪","🔥","❤️","💯","🎉","🌹","🍺",
+                      "🐶","🐱","🌸","⭐","⚡","💤","🤡","👀","🫡","🥰"]
+        return LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible()), count: 8),
+            spacing: 6) {
+            ForEach(emojis, id: \.self) { emoji in
+                Button { draft += emoji } label: {
+                    Text(emoji).font(.system(size: 24))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 }

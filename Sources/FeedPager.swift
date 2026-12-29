@@ -137,7 +137,8 @@ struct FeedPagerView: View {
                         onAvatar: { onAuthorTap?(items[i]) },
                         onSave: { Task { await saveVideo(items[i]) } },
                         rate: rate,
-                        onRate: { setRate($0) })
+                        onRate: { setRate($0) },
+                        showToast: showToast)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .offset(y: CGFloat(i - index) * geo.size.height + dragOffset)
                 }
@@ -410,16 +411,51 @@ struct VideoPageView: View {
     let onSave: () -> Void
     let rate: Float
     let onRate: (Float) -> Void
+    var showToast: (String) -> Void = { _ in }
+
+    @ObservedObject private var settings = AppSettings.shared
+    @State private var atlasIndex = 0
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black
+                if settings.ambientOn {
+                    // Ambient light: blurred cover fills the surround.
+                    CachedImage(url: item.coverURL)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .blur(radius: 60)
+                        .opacity(0.55)
+                }
                 CachedImage(url: item.coverURL)
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
 
-                if let player {
+                if item.isAtlas {
+                    TabView(selection: $atlasIndex) {
+                        ForEach(Array(item.imageURLs.enumerated()),
+                                id: \.offset) { i, url in
+                            CachedImage(url: url)
+                                .frame(width: geo.size.width,
+                                       height: geo.size.height)
+                                .clipped()
+                                .tag(i)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    VStack {
+                        Spacer()
+                        Text("\(atlasIndex + 1)/\(item.imageURLs.count)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.black.opacity(0.5),
+                                        in: Capsule())
+                            .padding(.bottom, bottomInset + 76)
+                    }
+                    .allowsHitTesting(false)
+                } else if let player {
                     PlayerLayerView(player: player)
                         .frame(width: geo.size.width, height: geo.size.height)
                 } else {
@@ -432,7 +468,15 @@ struct VideoPageView: View {
                     }
                 }
 
-                if isCurrent && userPaused {
+                if isCurrent && settings.danmakuOn
+                    && settings.uiMode != .minimal {
+                    DanmakuOverlay(photoId: item.id)
+                        .padding(.top, geo.safeAreaInsets.top + 64)
+                        .frame(height: 190)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+
+                if isCurrent && userPaused && !item.isAtlas {
                     Image(systemName: "play.fill")
                         .font(.system(size: 56))
                         .foregroundColor(.white.opacity(0.85))
@@ -454,11 +498,17 @@ struct VideoPageView: View {
                 VStack(spacing: 0) {
                     Spacer()
                     HStack(alignment: .bottom, spacing: 8) {
-                        infoBlock
-                            .frame(maxWidth: max(0, geo.size.width - 96),
-                                   alignment: .leading)
+                        if settings.uiMode != .minimal {
+                            infoBlock
+                                .frame(maxWidth: max(0, geo.size.width - 96),
+                                       alignment: .leading)
+                        }
                         Spacer(minLength: 0)
-                        actionRail
+                        if settings.uiMode == .standard {
+                            actionRail
+                        } else if settings.uiMode == .clean {
+                            cleanRail
+                        }
                     }
                     .padding(.leading, 16)
                     .padding(.trailing, 9)
@@ -547,17 +597,104 @@ struct VideoPageView: View {
                     }
                 }
                 Divider()
+                Button {
+                    let added = WatchLater.toggle(item)
+                    showToast(added ? "已加入稍后再看" : "已移出稍后再看")
+                } label: {
+                    Label(WatchLater.contains(item.id)
+                            ? "移出稍后再看" : "稍后再看",
+                          systemImage: "clock")
+                }
                 Button(action: onSave) {
                     Label("保存到相册", systemImage: "square.and.arrow.down")
                 }
                 Button(action: onAvatar) {
                     Label("作者主页", systemImage: "person.crop.circle")
                 }
+                Menu {
+                    ForEach(BlockedTags.tags(in: item.caption), id: \.self) { tag in
+                        Button {
+                            BlockedTags.add(tag)
+                            showToast("已屏蔽 #\(tag)，刷新后生效")
+                        } label: {
+                            Label("屏蔽 #\(tag)", systemImage: "eye.slash")
+                        }
+                    }
+                    if BlockedTags.tags(in: item.caption).isEmpty {
+                        Text("这条没有话题标签")
+                    }
+                } label: {
+                    Label("按标签屏蔽", systemImage: "eye.slash")
+                }
+                Divider()
+                Button {
+                    settings.danmakuOn.toggle()
+                    showToast(settings.danmakuOn ? "弹幕开" : "弹幕关")
+                } label: {
+                    Label(settings.danmakuOn ? "关闭弹幕" : "开启弹幕",
+                          systemImage: "text.bubble")
+                }
+                Menu {
+                    ForEach(UIMode.allCases, id: \.rawValue) { mode in
+                        Button {
+                            settings.uiMode = mode
+                        } label: {
+                            Label(mode.rawValue,
+                                  systemImage: settings.uiMode == mode
+                                    ? "checkmark" : "rectangle")
+                        }
+                    }
+                } label: {
+                    Label("界面模式", systemImage: "rectangle.on.rectangle")
+                }
             } label: {
                 KSRailMoreLabel()
             }
         }
         .mediaShadow()
+    }
+}
+
+extension VideoPageView {
+    /// 简洁 mode rail: bare icons, no glass capsule.
+    var cleanRail: some View {
+        VStack(spacing: 20) {
+            cleanButton(icon: liked ? "heart.fill" : "heart",
+                        text: formatCount(item.likeCount),
+                        tint: liked ? KSTheme.accent : .white,
+                        action: onLike)
+            cleanButton(icon: "ellipsis.bubble",
+                        text: formatCount(item.commentCount),
+                        action: onComment)
+            cleanButton(icon: collected ? "star.fill" : "star",
+                        text: formatCount(item.collectCount),
+                        tint: collected ? KSTheme.collectYellow : .white,
+                        action: onCollect)
+            cleanButton(icon: "arrowshape.turn.up.right",
+                        text: formatCount(item.shareCount),
+                        action: onShare)
+        }
+        .mediaShadow()
+    }
+
+    private func cleanButton(icon: String, text: String,
+                             tint: Color = .white,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 27, weight: .regular,
+                                  design: .rounded))
+                if !text.isEmpty {
+                    Text(text)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(tint)
+            .frame(width: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

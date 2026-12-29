@@ -137,15 +137,71 @@ enum KSAPI {
         return await send(request, referer: referer, expectResultCode: false)
     }
 
+
+    /// Request to another kuaishou host (live.kuaishou.com). Cookies and
+    /// kww are shared; signing only when `signed` (live list endpoints
+    /// are unsigned per captured contracts, websocketinfo is signed).
+    static func request(host: String, path: String, method: String = "GET",
+                        body: [String: Any]? = nil, referer: String,
+                        signed: Bool = false) async -> Response {
+        var bodyJSON: String? = nil
+        var bodyData: Data? = nil
+        if let body {
+            bodyData = try? JSONSerialization.data(withJSONObject: body)
+            bodyJSON = bodyData.flatMap { String(data: $0, encoding: .utf8) }
+        }
+        var urlString = "https://\(host)\(path)"
+        if signed {
+            let sig = FalconSigner.shared.sign(path: path, query: [],
+                                               bodyJSON: bodyJSON)
+            urlString += (path.contains("?") ? "&" : "?")
+                + "__NS_hxfalcon=\(FeedClient.axiosEncode(sig))&caver=2"
+        }
+        guard let url = URL(string: urlString) else {
+            return Response(errorText: "URL 构造失败")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 20
+        if let bodyData {
+            request.httpBody = bodyData
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return await send(request, referer: referer,
+                          origin: "https://\(host)")
+    }
+
+    /// Raw text fetch (live room page HTML for play URL extraction).
+    static func fetchText(urlString: String, referer: String) async
+        -> (text: String, status: Int?) {
+        guard let url = URL(string: urlString) else { return ("", nil) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(FeedClient.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        let cookie = await MainActor.run { Session.shared.cookieHeader }
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data, response) = try? await session.data(for: request)
+        else { return ("", nil) }
+        return (String(data: data, encoding: .utf8) ?? "",
+                (response as? HTTPURLResponse)?.statusCode)
+    }
+
     private static func send(_ request: URLRequest, referer: String,
-                             expectResultCode: Bool = true) async -> Response {
+                             expectResultCode: Bool = true,
+                             origin: String = "https://www.kuaishou.com") async -> Response {
         var result = Response()
         var req = request
         req.setValue(FeedClient.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.setValue("https://www.kuaishou.com", forHTTPHeaderField: "Origin")
+        req.setValue(origin, forHTTPHeaderField: "Origin")
         req.setValue(GuestSession.shared.kww, forHTTPHeaderField: "kww")
         let cookie = await MainActor.run { Session.shared.cookieHeader }
         req.setValue(cookie, forHTTPHeaderField: "Cookie")

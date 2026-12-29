@@ -6,6 +6,7 @@ final class ProfileListsModel: ObservableObject {
         case works = "作品"
         case liked = "喜欢"
         case collected = "收藏"
+        case watchLater = "稍后再看"
         case history = "历史"
     }
 
@@ -33,6 +34,11 @@ final class ProfileListsModel: ObservableObject {
             status = "本地观看历史 \(items.count) 条"
             return
         }
+        if kind == .watchLater {
+            items = WatchLater.load()
+            status = "稍后再看 \(items.count) 条（本地）"
+            return
+        }
         loading = true
         defer { loading = false }
 
@@ -57,11 +63,12 @@ final class ProfileListsModel: ObservableObject {
             result = await FeedClient.profileFeed(
                 userId: Session.shared.userId, pcursor: cursor)
         case .liked:
-            result = await FeedClient.likedFeed(pcursor: cursor)
+            result = await FeedClient.likedFeed(pcursor: cursor,
+                                                userId: Session.shared.userId)
         case .collected:
             result = await FeedClient.collectFeed(
                 userId: Session.shared.userId, pcursor: cursor)
-        case .history:
+        case .history, .watchLater:
             return
         }
         status = "\(kind.rawValue)接口 result=\(result.resultCode.map(String.init) ?? "?") · 本批 \(result.items.count) 条"
@@ -153,7 +160,11 @@ struct ProfileView: View {
                                  actionTitle: "登录快手账号", action: onLogin)
                 }
 
-                Text("快手原型 v0.6.0 · 界面基于 DouDuo (GPL-3.0) 修改")
+                settingsBlock
+                    .padding(.horizontal, 16)
+                    .padding(.top, 22)
+
+                Text("快手原型 v0.7.0 · 界面基于 DouDuo (GPL-3.0) 修改")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.3))
                     .padding(.top, 18)
@@ -181,6 +192,67 @@ struct ProfileView: View {
             set: { pagerIndex = $0?.index })) { selection in
             PagerSheetView(items: model.items, index: selection.index)
         }
+    }
+
+    @ObservedObject private var settings = AppSettings.shared
+
+    private var settingsBlock: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("设置")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+            HStack(spacing: 8) {
+                Text("界面模式")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                ForEach(UIMode.allCases, id: \.rawValue) { mode in
+                    Button(mode.rawValue) { settings.uiMode = mode }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(settings.uiMode == mode
+                                         ? .white : .white.opacity(0.55))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(settings.uiMode == mode
+                                    ? KSTheme.accent
+                                    : Color.white.opacity(0.1),
+                                    in: Capsule())
+                        .buttonStyle(.plain)
+                }
+            }
+            Toggle("弹幕", isOn: $settings.danmakuOn)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.85))
+                .tint(KSTheme.accent)
+            Toggle("环境光", isOn: $settings.ambientOn)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.85))
+                .tint(KSTheme.accent)
+            if !BlockedTags.all().isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("已屏蔽标签")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.7))
+                    ForEach(BlockedTags.all(), id: \.self) { tag in
+                        HStack {
+                            Text("#\(tag)")
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.85))
+                            Spacer()
+                            Button("解除") {
+                                BlockedTags.remove(tag)
+                                profileStatus = "已解除屏蔽 #\(tag)"
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(KSTheme.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func refreshAndLoad() async {
