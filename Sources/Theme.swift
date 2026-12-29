@@ -11,7 +11,7 @@
 import SwiftUI
 
 enum KSTheme {
-    /// Kuaishou accent orange (DouDuo uses Douyin red in the same role; DDTheme.accent in DouDuoPort/Theme.swift matches).
+    /// Kuaishou accent orange (DouDuo uses Douyin red in the same role; DDTheme.accent in DouDuoPort/DDTheme.swift matches).
     static let accent = Color(red: 1.0, green: 0.31, blue: 0.0) // Kuaishou orange #FF5000 (v0.8)
     static let collectYellow = Color(red: 1.0, green: 0.78, blue: 0.15)
     static let sheetCornerRadius: CGFloat = 32

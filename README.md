@@ -15,7 +15,7 @@ hxfalcon 签名与 kww/kwfv1 本地生成，SwiftUI 全屏刷视频。
 UserDefaults 键改 ks_ 前缀、图片请求加快手 UA/Referer、
 去掉 iOS 27.1/Duo 折叠屏分支）：
 
-- Theme.swift（DDTheme 指标 12/15/17/22/29、玻璃圆钮/胶囊、阴影）
+- DDTheme.swift（上游 Theme.swift 改名避冲突；DDTheme 指标 12/15/17/22/29、玻璃圆钮/胶囊、阴影）
 - DYRailCapsule.swift（右侧栏：54 列宽 / 44 胶囊 / 27pt 图标 / 间距 9·12）
 - DYLikeBurst.swift（双击爱心）、DYActionHUD.swift（轻提示胶囊）
 - DYVideoFit.swift（铺满宽度/捏合判定）、PlayerGestureView.swift
