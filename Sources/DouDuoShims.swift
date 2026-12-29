@@ -390,8 +390,7 @@ final class DYRainbowCapsuleView: UIView {
 /// 所以由 PlayerPage 把「加速开始/结束」交给这个对象，外层控件按住时直接调用。
 @MainActor final class DYBoostControl: ObservableObject {
     /// 正在加速：外层据此淡出按钮和状态图标。
-    @Published var boosting = false {
-    }
+    @Published var boosting = false
     var press: (Bool) -> Void = { _ in }
     private var held = false
     private var lastEnd = Date.distantPast
