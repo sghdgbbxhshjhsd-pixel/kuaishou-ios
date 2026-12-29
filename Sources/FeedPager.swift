@@ -3,11 +3,20 @@ import AVKit
 import MediaPlayer
 import Photos
 
+/// Player pool + full-screen pager. v0.8: chrome/gestures are the
+/// ported DouDuo components (DYRailColumn/DYMoreBubble rail,
+/// PlayerGestureView UIKit gesture host, DYLikeBurst hearts,
+/// DYVideoOptionsPanel, DYDanmakuEngine, DYPhotoViewer,
+/// DYIslandProgressRing, DYActionHUD toasts); data ops unchanged.
 @MainActor
 final class PlayerPool: ObservableObject {
     private var players: [String: AVPlayer] = [:]
     private var loopObservers: [String: NSObjectProtocol] = [:]
     var rate: Float = 1.0
+    var muted = false
+    /// Fired when the current item ends and auto-next is on.
+    var onEnded: ((String) -> Void)? = nil
+    var autoNext = false
 
     func player(for item: FeedItem) -> AVPlayer? {
         if let existing = players[item.id] { return existing }
@@ -15,11 +24,17 @@ final class PlayerPool: ObservableObject {
         let player = AVPlayer(url: url)
         player.actionAtItemEnd = .none
         player.automaticallyWaitsToMinimizeStalling = true
+        player.isMuted = muted
         loopObservers[item.id] = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
-            object: player.currentItem, queue: .main) { [weak player] _ in
-                player?.seek(to: .zero)
-                player?.play()
+            object: player.currentItem, queue: .main) { [weak self, weak player] _ in
+                guard let self else { return }
+                if self.autoNext, let onEnded = self.onEnded {
+                    onEnded(item.id)
+                } else {
+                    player?.seek(to: .zero)
+                    player?.play()
+                }
             }
         players[item.id] = player
         return player
@@ -45,6 +60,7 @@ final class PlayerPool: ObservableObject {
     func playOnly(item: FeedItem?) {
         for (id, player) in players {
             if id == item?.id {
+                player.isMuted = muted
                 player.rate = rate
                 player.play()
             } else {
@@ -63,6 +79,11 @@ final class PlayerPool: ObservableObject {
         if let current, let player = players[current.id], player.rate != 0 {
             player.rate = newRate
         }
+    }
+
+    func setMuted(_ value: Bool) {
+        muted = value
+        for player in players.values { player.isMuted = value }
     }
 
     func seek(item: FeedItem, deltaSeconds: Double) {
@@ -89,9 +110,10 @@ final class PlayerPool: ObservableObject {
     }
 }
 
-/// Full-screen vertical pager with DouDuo-style overlay and gestures:
-/// swipe up/down to change video, tap pause, double-tap like with heart
-/// burst, long-press 2x, horizontal drag to seek.
+/// Full-screen vertical pager, DouDuo default-mode chrome: paging
+/// ScrollView (PlayerGestureView leaks vertical pans to it), glass
+/// rail capsule + more bubble, left-bottom info block, danmaku
+/// engine layer, island progress ring in minimal mode.
 struct FeedPagerView: View {
     let items: [FeedItem]
     @Binding var index: Int
@@ -99,58 +121,60 @@ struct FeedPagerView: View {
     var isActive: Bool = true
     var onReachEnd: (() -> Void)? = nil
     var onAuthorTap: ((FeedItem) -> Void)? = nil
+    var onSettings: (() -> Void)? = nil
+    var onEdgeBack: (() -> Void)? = nil
     var showToast: (String) -> Void = { _ in }
 
     @StateObject private var pool = PlayerPool()
+    @StateObject private var boost = DYBoostControl()
     @ObservedObject private var session = Session.shared
-    @State private var dragOffset: CGFloat = 0
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    // Same @AppStorage keys DYVideoOptionsPanel writes.
+    @AppStorage("ks_muted_v1") private var muted = false
+    @AppStorage("ks_playback_rate_v1") private var playbackRate = 1.0
+    @AppStorage("ks_bg_play_v1") private var backgroundPlay = false
+    @AppStorage("ks_autoplay_v1") private var autoNext = false
+    @AppStorage(DYVideoFit.preferenceKey) private var fillWidth = true
+    @AppStorage(DYCameraCutout.key) private var islandRing = true
+
+    @State private var scrollIndex: Int? = nil
     @State private var seekOffset: CGFloat = 0
     @State private var userPaused = false
     @State private var showComments = false
+    @State private var showOptions = false
+    @State private var photoTarget: DYPhotoViewerTarget? = nil
     @State private var likedIds: Set<String> = []
     @State private var collectedIds: Set<String> = []
     @State private var followingIds: Set<String> = []
-    @State private var heartBurst = false
-    @State private var rate: Float = 1.0
+    @State private var boostLocked = false
+    @State private var pinchScale: CGFloat = 1
     @State private var showLogin = false
+
+    private var currentItem: FeedItem? {
+        items.indices.contains(index) ? items[index] : nil
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black
-                ForEach([index - 1, index, index + 1]
-                            .filter { items.indices.contains($0) }, id: \.self) { i in
-                    VideoPageView(
-                        item: items[i],
-                        player: pool.player(for: items[i]),
-                        isCurrent: i == index,
-                        userPaused: userPaused,
-                        liked: likedIds.contains(items[i].id),
-                        collected: collectedIds.contains(items[i].id),
-                        following: followingIds.contains(items[i].authorId),
-                        bottomInset: bottomInset,
-                        onLike: { Task { await toggleLike(items[i]) } },
-                        onCollect: { Task { await toggleCollect(items[i]) } },
-                        onComment: { showComments = true },
-                        onShare: { share(items[i]) },
-                        onFollow: { Task { await toggleFollow(items[i]) } },
-                        onAvatar: { onAuthorTap?(items[i]) },
-                        onSave: { Task { await saveVideo(items[i]) } },
-                        rate: rate,
-                        onRate: { setRate($0) },
-                        showToast: showToast)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .offset(y: CGFloat(i - index) * geo.size.height + dragOffset)
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                            page(item, at: i, size: geo.size)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .id(i)
+                        }
+                    }
+                    .scrollTargetLayout()
                 }
-
-                if heartBurst {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 96))
-                        .foregroundColor(Color(red: 1.0, green: 0.19, blue: 0.33))
-                        .shadow(color: .black.opacity(0.4), radius: 12, y: 2)
-                        .scaleEffect(heartBurst ? 1.0 : 0.4)
-                        .opacity(heartBurst ? 1 : 0)
-                        .allowsHitTesting(false)
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrollIndex, anchor: .top)
+                .scrollIndicators(.hidden)
+                .onChange(of: scrollIndex) { _, newValue in
+                    if let newValue, newValue != index { index = newValue }
                 }
 
                 if abs(seekOffset) > 24 {
@@ -159,21 +183,20 @@ struct FeedPagerView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Color.black.opacity(0.6))
-                        .clipShape(Capsule())
+                        .background(Color.black.opacity(0.6), in: Capsule())
                         .allowsHitTesting(false)
                 }
 
-                if rate != 1.0 {
+                if boostLocked || playbackRate != 1.0 {
                     VStack {
                         HStack {
                             Spacer()
-                            Text("\(String(format: "%g", rate))x")
+                            Text(boostLocked ? "2x 已锁定"
+                                 : "\(String(format: "%g", playbackRate))x")
                                 .font(.system(size: 12, weight: .bold).monospacedDigit())
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Color.black.opacity(0.5))
-                                .clipShape(Capsule())
+                                .background(Color.black.opacity(0.5), in: Capsule())
                                 .padding(.trailing, 12)
                                 .padding(.top, geo.safeAreaInsets.top + 52)
                         }
@@ -181,138 +204,282 @@ struct FeedPagerView: View {
                     }
                     .allowsHitTesting(false)
                 }
+
+                // DouDuo shows the island ring in immersive mode only.
+                if islandRing && settings.uiMode == .minimal {
+                    DYIslandProgressRing()
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard items.indices.contains(index) else { return }
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.55)) {
-                    heartBurst = true
-                }
-                Task {
-                    try? await Task.sleep(nanoseconds: 650_000_000)
-                    withAnimation(.easeOut(duration: 0.25)) { heartBurst = false }
-                }
-                if !likedIds.contains(items[index].id) {
-                    Task { await toggleLike(items[index]) }
-                }
-            }
-            .onTapGesture {
-                userPaused.toggle()
-                syncPlayback()
-            }
-            .onLongPressGesture(minimumDuration: 0.45, pressing: { pressing in
-                guard items.indices.contains(index) else { return }
-                if pressing {
-                    pool.setRate(2.0, current: items[index])
-                } else {
-                    pool.setRate(rate, current: items[index])
-                }
-            }, perform: {})
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { value in
-                        if abs(value.translation.width) > abs(value.translation.height) * 1.4 {
-                            seekOffset = value.translation.width
-                            dragOffset = 0
-                        } else {
-                            seekOffset = 0
-                            var offset = value.translation.height
-                            if (index == 0 && offset > 0)
-                                || (index == items.count - 1 && offset < 0) {
-                                offset /= 3
-                            }
-                            dragOffset = offset
-                        }
-                    }
-                    .onEnded { value in
-                        if abs(seekOffset) > 24, items.indices.contains(index) {
-                            pool.seek(item: items[index],
-                                      deltaSeconds: Double(seekOffset) / 12.0)
-                            seekOffset = 0
-                            return
-                        }
-                        seekOffset = 0
-                        let height = geo.size.height
-                        let threshold = height * 0.18
-                        let predicted = value.predictedEndTranslation.height
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            if (dragOffset < -threshold || predicted < -height * 0.4),
-                               index < items.count - 1 {
-                                index += 1
-                            } else if (dragOffset > threshold || predicted > height * 0.4),
-                                      index > 0 {
-                                index -= 1
-                            }
-                            dragOffset = 0
-                        }
-                    }
-            )
         }
         .onAppear {
+            scrollIndex = index
+            boost.press = { pressing in setBoost(pressing) }
+            pool.onEnded = { endedId in
+                guard currentItem?.id == endedId, index < items.count - 1 else {
+                    if let item = currentItem { pool.seek(item: item, deltaSeconds: -1e9) }
+                    syncPlayback()
+                    return
+                }
+                withAnimation(.easeOut(duration: 0.25)) { index += 1 }
+            }
+            applyPreferences()
             syncPlayback()
             recordCurrent()
         }
         .onDisappear { pool.pauseAll() }
-        .onChange(of: index) { _ in
+        .onChange(of: index) { _, newIndex in
+            if scrollIndex != newIndex { scrollIndex = newIndex }
             userPaused = false
+            boostLocked = false
             syncPlayback()
-            if items.indices.contains(index) {
-                WatchHistory.record(items[index])
+            if items.indices.contains(newIndex) {
+                WatchHistory.record(items[newIndex])
             }
-            if index >= items.count - 4 { onReachEnd?() }
+            if newIndex >= items.count - 4 { onReachEnd?() }
         }
-        .onChange(of: items.count) { _ in
+        .onChange(of: items.count) { _, _ in
             if index >= items.count { index = max(0, items.count - 1) }
             syncPlayback()
-            // First loaded item counts as watched too (previously only
-            // index changes recorded, so the first video never landed
-            // in 历史).
             recordCurrent()
         }
-        .onChange(of: isActive) { active in
+        .onChange(of: isActive) { _, active in
             if active { syncPlayback() } else { pool.pauseAll() }
         }
+        .onChange(of: scenePhase) { _, phase in
+            // 听书模式 (backgroundPlay): keep audio going off-screen.
+            if phase != .active && !backgroundPlay { pool.pauseAll() }
+            if phase == .active && isActive { syncPlayback() }
+        }
+        .onChange(of: muted) { _, _ in applyPreferences() }
+        .onChange(of: playbackRate) { _, _ in applyPreferences() }
+        .onChange(of: autoNext) { _, _ in applyPreferences() }
         .sheet(isPresented: $showComments) {
-            if items.indices.contains(index) {
-                CommentsView(photoId: items[index].id)
-                    .presentationDetents([.fraction(0.72), .large])
+            if let item = currentItem {
+                CommentsView(photoId: item.id)
+                    .presentationDetents([.fraction(0.62), .large])
                     .presentationDragIndicator(.visible)
                     .ksSheetCornerRadius()
             }
         }
+        .sheet(isPresented: $showOptions) {
+            DYVideoOptionsPanel(
+                onDislike: { dislikeCurrent() },
+                onSendDanmaku: { showComments = true },
+                onWatchLater: { toggleWatchLater() },
+                onSettings: onSettings)
+                .presentationDetents([.fraction(0.55), .large])
+                .presentationDragIndicator(.visible)
+                .ksSheetCornerRadius()
+                .environment(\.colorScheme, .dark)
+        }
         .sheet(isPresented: $showLogin) { LoginView() }
+        .dyPhotoViewer($photoTarget)
+    }
+
+    private func page(_ item: FeedItem, at i: Int, size: CGSize) -> some View {
+        VideoPageView(
+            item: item,
+            player: pool.player(for: item),
+            isCurrent: i == index,
+            userPaused: userPaused,
+            liked: likedIds.contains(item.id),
+            collected: collectedIds.contains(item.id),
+            following: followingIds.contains(item.authorId),
+            bottomInset: bottomInset,
+            fillWidth: fillWidth,
+            pinchScale: i == index ? pinchScale : 1,
+            boost: boost,
+            gestures: i == index ? gestureView(for: item) : nil,
+            onLike: { Task { await toggleLike(item) } },
+            onCollect: { Task { await toggleCollect(item) } },
+            onComment: { showComments = true },
+            onShare: { share(item) },
+            onFollow: { Task { await toggleFollow(item) } },
+            onAvatar: { onAuthorTap?(item) },
+            moreItems: { moreItems(for: item) })
+    }
+
+    /// Ported DouDuo gesture host: tap pause / double-tap like with
+    /// heart burst / side long-press 2x (slide down locks, up unlocks)
+    /// / center long-press video options / horizontal seek / pinch
+    /// fit-fill / left-edge back. Vertical pans leak to the pager.
+    private func gestureView(for item: FeedItem) -> PlayerGestureView {
+        PlayerGestureView(
+            onSingleTap: {
+                if item.isAtlas {
+                    photoTarget = DYPhotoViewerTarget(urls: item.imageURLs, start: 0)
+                } else {
+                    userPaused.toggle()
+                    syncPlayback()
+                }
+            },
+            onDoubleTap: {
+                if !likedIds.contains(item.id) {
+                    Task { await toggleLike(item) }
+                }
+            },
+            onLongPress: { pressing in setBoost(pressing) },
+            onLongPressLock: {
+                boostLocked = true
+                pool.setRate(2.0, current: currentItem)
+                DYActionHUD.show("2x 已锁定", icon: "lock.fill")
+            },
+            onLongPressUnlock: {
+                boostLocked = false
+                pool.setRate(Float(playbackRate), current: currentItem)
+                DYActionHUD.show("已恢复 \(String(format: "%g", playbackRate))x",
+                                 icon: "lock.open.fill")
+            },
+            onContextMenu: { showOptions = true },
+            onSeekBegan: {},
+            onSeekChanged: { dx, _ in seekOffset = dx },
+            onSeekEnded: {
+                if abs(seekOffset) > 24 {
+                    pool.seek(item: item, deltaSeconds: Double(seekOffset) / 12.0)
+                }
+                seekOffset = 0
+            },
+            onEdgeChanged: { _ in },
+            onEdgeEnded: { dx, velocity, _ in
+                if dx > 70 || velocity > 700 { onEdgeBack?() }
+            },
+            verticalFirst: true,
+            onPinchBegan: {},
+            onPinchChanged: { pinchScale = $0 },
+            onPinchEnded: { scale in
+                if let fill = DYVideoFit.pinchCommit(magnitude: scale) {
+                    fillWidth = fill
+                    DYActionHUD.toggled(DYVideoFit.title, fill)
+                }
+                withAnimation(.easeOut(duration: 0.2)) { pinchScale = DYVideoFit.releasedScale }
+            },
+            onPinchCancelled: {
+                withAnimation(.easeOut(duration: 0.2)) { pinchScale = DYVideoFit.releasedScale }
+            })
+    }
+
+    /// DYMoreBubble grid (DouDuo three-column glass bubble). Every
+    /// tile is wired to a real action; Douyin-only entries (私信转发/
+    /// 电视) are omitted rather than faked.
+    private func moreItems(for item: FeedItem) -> [DYConceptMoreItem] {
+        var items: [DYConceptMoreItem] = [
+            DYConceptMoreItem(id: "ks.more.save", title: "保存到相册",
+                              icon: "square.and.arrow.down") {
+                Task { await saveVideo(item) }
+            },
+            DYConceptMoreItem(id: "ks.more.watchlater", title: "稍后再看",
+                              icon: "clock", isOn: WatchLater.contains(item.id),
+                              closes: false) {
+                _ = WatchLater.toggle(item)
+            },
+            DYConceptMoreItem(id: "ks.more.danmaku", title: "弹幕",
+                              icon: "text.bubble", isOn: settings.danmakuOn,
+                              closes: false) {
+                settings.danmakuOn.toggle()
+            },
+            DYConceptMoreItem(id: "ks.more.ambient", title: "环境光",
+                              icon: "lightbulb", isOn: settings.ambientOn,
+                              closes: false) {
+                settings.ambientOn.toggle()
+            },
+            DYConceptMoreItem(id: DYVideoFit.moreIdentifier, title: DYVideoFit.title,
+                              icon: "rectangle.expand.vertical", isOn: fillWidth,
+                              closes: false) {
+                fillWidth.toggle()
+            },
+            DYConceptMoreItem(id: "ks.more.mode", title: "界面模式",
+                              icon: "rectangle.on.rectangle") {
+                let all = UIMode.allCases
+                let next = all[(all.firstIndex(of: settings.uiMode).map { $0 + 1 } ?? 0) % all.count]
+                settings.uiMode = next
+                DYActionHUD.show("界面模式：\(next.rawValue)", icon: "rectangle.on.rectangle")
+            },
+            DYConceptMoreItem(id: "ks.more.options", title: "视频设置",
+                              icon: "slider.horizontal.3") {
+                showOptions = true
+            },
+            DYConceptMoreItem(id: "ks.more.author", title: "作者主页",
+                              icon: "person.crop.circle") {
+                onAuthorTap?(item)
+            },
+            DYConceptMoreItem(id: "ks.more.copy", title: "复制链接",
+                              icon: "link") {
+                share(item)
+            },
+        ]
+        let tags = BlockedTags.tags(in: item.caption)
+        if let tag = tags.first {
+            items.append(DYConceptMoreItem(
+                id: "ks.more.block", title: "屏蔽 #\(tag)", icon: "eye.slash") {
+                BlockedTags.add(tag)
+                DYActionHUD.show("已屏蔽 #\(tag)，刷新后生效", icon: "eye.slash")
+            })
+        }
+        items.append(DYConceptMoreItem(
+            id: "ks.dislike", title: "不感兴趣", icon: "hand.thumbsdown") {
+            dislikeCurrent()
+        })
+        return items
+    }
+
+    private func dislikeCurrent() {
+        guard let item = currentItem else { return }
+        let tags = BlockedTags.tags(in: item.caption)
+        if let tag = tags.first {
+            BlockedTags.add(tag)
+            DYActionHUD.show("已屏蔽 #\(tag)，刷新后生效", icon: "hand.thumbsdown")
+        } else {
+            DYActionHUD.show("这条没有话题标签，屏蔽不了", icon: "hand.thumbsdown")
+        }
+        if index < items.count - 1 {
+            withAnimation(.easeOut(duration: 0.25)) { index += 1 }
+        }
+    }
+
+    private func toggleWatchLater() {
+        guard let item = currentItem else { return }
+        let added = WatchLater.toggle(item)
+        DYActionHUD.show(added ? "已加入稍后再看" : "已移出稍后再看", icon: "clock")
+    }
+
+    private func setBoost(_ pressing: Bool) {
+        boost.boosting = pressing
+        if pressing {
+            pool.setRate(2.0, current: currentItem)
+        } else if !boostLocked {
+            pool.setRate(Float(playbackRate), current: currentItem)
+        }
+    }
+
+    private func applyPreferences() {
+        pool.setMuted(muted)
+        pool.autoNext = autoNext
+        if !boostLocked {
+            pool.setRate(Float(playbackRate), current: currentItem)
+        }
     }
 
     private func recordCurrent() {
-        if isActive, items.indices.contains(index) {
-            WatchHistory.record(items[index])
+        if isActive, let item = currentItem {
+            WatchHistory.record(item)
         }
     }
 
     private func syncPlayback() {
-        guard isActive, items.indices.contains(index) else {
+        guard isActive, let item = currentItem else {
             if !isActive { pool.pauseAll() }
             return
         }
         pool.prepare(items: items, around: index)
         if userPaused { pool.pauseAll() }
-        else { pool.playOnly(item: items[index]) }
-    }
-
-    private func setRate(_ newRate: Float) {
-        rate = newRate
-        if items.indices.contains(index) {
-            pool.setRate(newRate, current: items[index])
-        }
-        showToast("倍速 \(String(format: "%g", newRate))x")
+        else { pool.playOnly(item: item) }
     }
 
     private func share(_ item: FeedItem) {
-        let text = "https://www.kuaishou.com/short-video/\(item.id)"
-        UIPasteboard.general.string = text
-        showToast("视频链接已复制")
+        UIPasteboard.general.string = "https://www.kuaishou.com/short-video/\(item.id)"
+        DYActionHUD.show("视频链接已复制", icon: "link")
     }
 
     @MainActor
@@ -338,7 +505,7 @@ struct FeedPagerView: View {
             body: ["photoId": item.id])
         if resp.resultCode == 1 {
             if cancel { collectedIds.remove(item.id) } else { collectedIds.insert(item.id) }
-            showToast(cancel ? "已取消收藏" : "收藏成功")
+            DYActionHUD.show(cancel ? "已取消收藏" : "收藏成功", icon: "star.fill")
         } else {
             showToast("收藏失败 result=\(resp.resultCode.map(String.init) ?? "?") \(resp.rawPreview.prefix(100))")
         }
@@ -348,7 +515,7 @@ struct FeedPagerView: View {
     private func toggleFollow(_ item: FeedItem) async {
         guard session.isLoggedIn else { showLogin = true; return }
         guard !item.authorId.isEmpty else {
-            showToast("这条没有作者 ID，关注不了")
+            DYActionHUD.show("这条没有作者 ID，关注不了", icon: "person.crop.circle.badge.xmark")
             return
         }
         let cancel = followingIds.contains(item.authorId)
@@ -358,7 +525,7 @@ struct FeedPagerView: View {
         if resp.resultCode == 1 {
             if cancel { followingIds.remove(item.authorId) }
             else { followingIds.insert(item.authorId) }
-            showToast(cancel ? "已取消关注" : "关注成功")
+            DYActionHUD.show(cancel ? "已取消关注" : "关注成功", icon: "person.crop.circle.badge.checkmark")
         } else {
             showToast("关注失败 result=\(resp.resultCode.map(String.init) ?? "?") \(resp.rawPreview.prefix(100))")
         }
@@ -367,10 +534,10 @@ struct FeedPagerView: View {
     @MainActor
     private func saveVideo(_ item: FeedItem) async {
         guard let url = item.videoURL else {
-            showToast("这条没有视频地址")
+            DYActionHUD.show("这条没有视频地址", icon: "exclamationmark.triangle")
             return
         }
-        showToast("下载中…")
+        DYActionHUD.show("下载中…", icon: "arrow.down.circle")
         do {
             var request = URLRequest(url: url)
             request.setValue(FeedClient.userAgent, forHTTPHeaderField: "User-Agent")
@@ -378,20 +545,20 @@ struct FeedPagerView: View {
             let (tempURL, _) = try await URLSession.shared.download(for: request)
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
-                showToast("没有相册权限，去设置里打开")
+                DYActionHUD.show("没有相册权限，去设置里打开", icon: "photo.badge.exclamationmark")
                 return
             }
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempURL)
             }
-            showToast("已保存到相册")
+            DYActionHUD.show("已保存到相册", icon: "checkmark.circle.fill")
         } catch {
             showToast("保存失败：\(error.localizedDescription)")
         }
     }
 }
 
-// MARK: - One full-screen page (DouDuo-style overlay)
+// MARK: - One full-screen page (DouDuo default chrome)
 
 struct VideoPageView: View {
     let item: FeedItem
@@ -402,77 +569,47 @@ struct VideoPageView: View {
     let collected: Bool
     let following: Bool
     let bottomInset: CGFloat
+    var fillWidth: Bool = true
+    var pinchScale: CGFloat = 1
+    var boost: DYBoostControl? = nil
+    var gestures: PlayerGestureView? = nil
     let onLike: () -> Void
     let onCollect: () -> Void
     let onComment: () -> Void
     let onShare: () -> Void
     let onFollow: () -> Void
     let onAvatar: () -> Void
-    let onSave: () -> Void
-    let rate: Float
-    let onRate: (Float) -> Void
-    var showToast: (String) -> Void = { _ in }
+    var moreItems: () -> [DYConceptMoreItem] = { [] }
 
     @ObservedObject private var settings = AppSettings.shared
     @State private var atlasIndex = 0
+    @State private var photoTarget: DYPhotoViewerTarget? = nil
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black
                 if settings.ambientOn {
-                    // Ambient light: blurred cover fills the surround.
                     CachedImage(url: item.coverURL)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .blur(radius: 60)
                         .opacity(0.55)
                 }
-                CachedImage(url: item.coverURL)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
+                media(size: geo.size)
+                    .scaleEffect(pinchScale)
 
-                if item.isAtlas {
-                    TabView(selection: $atlasIndex) {
-                        ForEach(Array(item.imageURLs.enumerated()),
-                                id: \.offset) { i, url in
-                            CachedImage(url: url)
-                                .frame(width: geo.size.width,
-                                       height: geo.size.height)
-                                .clipped()
-                                .tag(i)
-                        }
-                    }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
-                    VStack {
-                        Spacer()
-                        Text("\(atlasIndex + 1)/\(item.imageURLs.count)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Color.black.opacity(0.5),
-                                        in: Capsule())
-                            .padding(.bottom, bottomInset + 76)
-                    }
-                    .allowsHitTesting(false)
-                } else if let player {
-                    PlayerLayerView(player: player)
+                // Gesture host sits under the chrome so rail/info taps
+                // land on the buttons, everything else on the gestures.
+                if isCurrent, let gestures {
+                    gestures
                         .frame(width: geo.size.width, height: geo.size.height)
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.largeTitle)
-                            .foregroundColor(.orange)
-                        Text("这条没有可播放的视频地址")
-                            .foregroundColor(.white.opacity(0.8))
-                    }
                 }
 
-                if isCurrent && settings.danmakuOn
-                    && settings.uiMode != .minimal {
-                    DanmakuOverlay(photoId: item.id)
+                if isCurrent && settings.danmakuOn && settings.uiMode != .minimal {
+                    DanmakuOverlay(photoId: item.id, player: player)
                         .padding(.top, geo.safeAreaInsets.top + 64)
-                        .frame(height: 190)
+                        .frame(height: 260)
                         .frame(maxHeight: .infinity, alignment: .top)
                 }
 
@@ -481,6 +618,7 @@ struct VideoPageView: View {
                         .font(.system(size: 56))
                         .foregroundColor(.white.opacity(0.85))
                         .shadow(color: .black.opacity(0.5), radius: 10, y: 2)
+                        .allowsHitTesting(false)
                 }
 
                 VStack(spacing: 0) {
@@ -492,9 +630,6 @@ struct VideoPageView: View {
                 }
                 .allowsHitTesting(false)
 
-                // DouDuo default chrome: bottom-left info block (avatar +
-                // name row, expandable caption) and a glass-capsule action
-                // rail on the right, bottom-aligned with the info block.
                 VStack(spacing: 0) {
                     Spacer()
                     HStack(alignment: .bottom, spacing: 8) {
@@ -519,7 +654,7 @@ struct VideoPageView: View {
                 if isCurrent, let player {
                     VStack(spacing: 0) {
                         Spacer()
-                        PlaybackProgressBar(player: player)
+                        PlaybackProgressBar(player: player, itemId: item.id)
                             .padding(.bottom, bottomInset)
                     }
                     .allowsHitTesting(false)
@@ -527,6 +662,49 @@ struct VideoPageView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
+        }
+        .dyPhotoViewer($photoTarget)
+    }
+
+    @ViewBuilder
+    private func media(size: CGSize) -> some View {
+        if item.isAtlas {
+            ZStack(alignment: .bottom) {
+                TabView(selection: $atlasIndex) {
+                    ForEach(Array(item.imageURLs.enumerated()), id: \.offset) { i, url in
+                        CachedImage(url: url, contentMode: fillWidth ? .fill : .fit)
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                            .tag(i)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                Text("\(atlasIndex + 1)/\(item.imageURLs.count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.black.opacity(0.5), in: Capsule())
+                    .padding(.bottom, bottomInset + 76)
+                    .allowsHitTesting(false)
+            }
+        } else if let player {
+            ZStack {
+                CachedImage(url: item.coverURL)
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                PlayerLayerView(player: player,
+                                gravity: fillWidth ? .resizeAspectFill : .resizeAspect)
+                    .frame(width: size.width, height: size.height)
+            }
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.largeTitle)
+                    .foregroundColor(.orange)
+                Text("这条没有可播放的视频地址")
+                    .foregroundColor(.white.opacity(0.8))
+            }
+            .frame(width: size.width, height: size.height)
         }
     }
 
@@ -564,99 +742,35 @@ struct VideoPageView: View {
         .mediaShadow()
     }
 
-    /// DouDuo actions(): glass capsule (like/comment/collect/share, line
-    /// icons, count below) + standalone glass "more" circle, group
-    /// spacing 12.
+    /// Ported DYRailColumn: glass capsule (like/comment/collect/share,
+    /// 27pt line glyphs in a 44 capsule / 54 column, count below) +
+    /// standalone glass "more" circle opening DYMoreBubble.
     private var actionRail: some View {
-        VStack(spacing: KSTheme.actionGroupSpacing) {
-            KSRailCapsule(slots: [
-                KSRailSlot(id: "like",
+        DYRailColumn(
+            slots: [
+                DYRailSlot(id: "ks.like",
                            icon: liked ? "heart.fill" : "heart",
                            text: formatCount(item.likeCount),
                            tint: liked ? KSTheme.accent : .white,
-                           action: onLike),
-                KSRailSlot(id: "comment", icon: "ellipsis.bubble",
+                           label: "点赞", action: onLike),
+                DYRailSlot(id: "ks.comment", icon: "ellipsis.bubble",
                            text: formatCount(item.commentCount),
-                           action: onComment),
-                KSRailSlot(id: "collect",
+                           tint: .white, label: "评论", action: onComment),
+                DYRailSlot(id: "ks.collect",
                            icon: collected ? "star.fill" : "star",
                            text: formatCount(item.collectCount),
                            tint: collected ? KSTheme.collectYellow : .white,
-                           action: onCollect),
-                KSRailSlot(id: "share", icon: "arrowshape.turn.up.right",
+                           label: "收藏", action: onCollect),
+                DYRailSlot(id: "ks.share", icon: "arrowshape.turn.up.right",
                            text: formatCount(item.shareCount),
-                           action: onShare),
-            ])
-            Menu {
-                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
-                    Button {
-                        onRate(value)
-                    } label: {
-                        Label("\(String(format: "%g", value))x",
-                              systemImage: rate == value ? "checkmark" : "gauge")
-                    }
-                }
-                Divider()
-                Button {
-                    let added = WatchLater.toggle(item)
-                    showToast(added ? "已加入稍后再看" : "已移出稍后再看")
-                } label: {
-                    Label(WatchLater.contains(item.id)
-                            ? "移出稍后再看" : "稍后再看",
-                          systemImage: "clock")
-                }
-                Button(action: onSave) {
-                    Label("保存到相册", systemImage: "square.and.arrow.down")
-                }
-                Button(action: onAvatar) {
-                    Label("作者主页", systemImage: "person.crop.circle")
-                }
-                Menu {
-                    ForEach(BlockedTags.tags(in: item.caption), id: \.self) { tag in
-                        Button {
-                            BlockedTags.add(tag)
-                            showToast("已屏蔽 #\(tag)，刷新后生效")
-                        } label: {
-                            Label("屏蔽 #\(tag)", systemImage: "eye.slash")
-                        }
-                    }
-                    if BlockedTags.tags(in: item.caption).isEmpty {
-                        Text("这条没有话题标签")
-                    }
-                } label: {
-                    Label("按标签屏蔽", systemImage: "eye.slash")
-                }
-                Divider()
-                Button {
-                    settings.danmakuOn.toggle()
-                    showToast(settings.danmakuOn ? "弹幕开" : "弹幕关")
-                } label: {
-                    Label(settings.danmakuOn ? "关闭弹幕" : "开启弹幕",
-                          systemImage: "text.bubble")
-                }
-                Menu {
-                    ForEach(UIMode.allCases, id: \.rawValue) { mode in
-                        Button {
-                            settings.uiMode = mode
-                        } label: {
-                            Label(mode.rawValue,
-                                  systemImage: settings.uiMode == mode
-                                    ? "checkmark" : "rectangle")
-                        }
-                    }
-                } label: {
-                    Label("界面模式", systemImage: "rectangle.on.rectangle")
-                }
-            } label: {
-                KSRailMoreLabel()
-            }
-        }
-        .mediaShadow()
+                           tint: .white, label: "分享", action: onShare),
+            ],
+            tint: .white, moreID: "ks.more", more: moreItems)
     }
 }
 
 extension VideoPageView {
-    /// 简洁 mode rail: bare icons, no glass capsule.
+    /// 简洁 mode rail: bare icons, no glass capsule (DouDuo clean mode).
     var cleanRail: some View {
         VStack(spacing: 20) {
             cleanButton(icon: liked ? "heart.fill" : "heart",
@@ -673,6 +787,13 @@ extension VideoPageView {
             cleanButton(icon: "arrowshape.turn.up.right",
                         text: formatCount(item.shareCount),
                         action: onShare)
+            DYMoreBubbleButton(id: "ks.more", items: moreItems) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 23, weight: .regular, design: .rounded))
+                    .foregroundStyle(.white)
+                    .frame(width: 52, height: 36)
+                    .contentShape(Rectangle())
+            }
         }
         .mediaShadow()
     }
@@ -683,8 +804,7 @@ extension VideoPageView {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 27, weight: .regular,
-                                  design: .rounded))
+                    .font(.system(size: 27, weight: .regular, design: .rounded))
                 if !text.isEmpty {
                     Text(text)
                         .font(.caption2.weight(.semibold).monospacedDigit())
@@ -700,6 +820,7 @@ extension VideoPageView {
 
 struct PlaybackProgressBar: View {
     let player: AVPlayer
+    var itemId: String = ""
     @State private var progress: Double = 0
     private let timer = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
@@ -718,6 +839,9 @@ struct PlaybackProgressBar: View {
             let current = player.currentTime().seconds
             if duration.isFinite, duration > 0, current.isFinite {
                 progress = current / duration
+                // Feed the ported island ring / rail progress.
+                DDRailProgress.shared.update(id: itemId, fraction: progress,
+                                             seeking: false)
             } else {
                 progress = 0
             }
@@ -727,11 +851,12 @@ struct PlaybackProgressBar: View {
 
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    var gravity: AVLayerVideoGravity = .resizeAspectFill
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspectFill
+        view.playerLayer.videoGravity = gravity
         return view
     }
 
@@ -739,6 +864,7 @@ struct PlayerLayerView: UIViewRepresentable {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
+        uiView.playerLayer.videoGravity = gravity
     }
 
     final class PlayerUIView: UIView {
@@ -748,8 +874,8 @@ struct PlayerLayerView: UIViewRepresentable {
 }
 
 /// Video grid used by author page, search results and profile lists.
-/// Cell adapted from DouDuo DYGrid.cell: 3/4 cover, bottom gradient with
-/// caption2 description (2 lines) over heart count.
+/// Cell adapted from DouDuo DYGrid.cell: 3/4 cover, bottom gradient
+/// with caption2 description (2 lines) over heart count.
 struct VideoGridView: View {
     let items: [FeedItem]
     let onTap: (Int) -> Void
@@ -761,10 +887,8 @@ struct VideoGridView: View {
     var body: some View {
         LazyVGrid(columns: columns, spacing: 2) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                Button { onTap(index) } label: {
-                    cell(item)
-                }
-                .buttonStyle(.plain)
+                Button { onTap(index) } label: { cell(item) }
+                    .buttonStyle(.plain)
             }
         }
     }
@@ -773,7 +897,11 @@ struct VideoGridView: View {
         Color.black.opacity(0.4)
             .aspectRatio(3.0 / 4.0, contentMode: .fit)
             .overlay {
-                CachedImage(url: item.coverURL)
+                CachedAsyncImage(url: item.coverURL, thumbnailMaxPixel: 480) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Color.white.opacity(0.06)
+                }
             }
             .clipped()
             .overlay(alignment: .bottomLeading) {
@@ -800,7 +928,8 @@ struct VideoGridView: View {
     }
 }
 
-/// Toast capsule shared by feed and pager sheet.
+/// Toast capsule for long diagnostic messages (short confirmations go
+/// through the ported DYActionHUD instead).
 struct KSToastView: View {
     let text: String
 
@@ -820,6 +949,8 @@ struct KSToastView: View {
 }
 
 /// Full-screen pager presented over grids (search/author/profile).
+/// Left-edge swipe (PlayerGestureView edge pan + DYEdgeBackStrip on
+/// the chrome) dismisses, DouDuo style.
 struct PagerSheetView: View {
     let items: [FeedItem]
     @State var index: Int
@@ -832,6 +963,7 @@ struct PagerSheetView: View {
             FeedPagerView(items: items, index: $index,
                           bottomInset: 24,
                           onAuthorTap: { authorItem = $0 },
+                          onEdgeBack: { dismiss() },
                           showToast: showToast)
             Button { dismiss() } label: {
                 Image(systemName: "chevron.backward")
@@ -858,6 +990,7 @@ struct PagerSheetView: View {
         .background(Color.black)
         .ignoresSafeArea()
         .animation(.snappy(duration: 0.25), value: toast)
+        .dyEdgeBack { dismiss() }
         .sheet(item: $authorItem) { item in
             AuthorView(authorId: item.authorId, fallbackName: item.authorName,
                        fallbackAvatar: item.avatarURL)

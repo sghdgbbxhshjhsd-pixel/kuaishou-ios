@@ -163,7 +163,12 @@ struct ContentView: View {
             .ignoresSafeArea(.container, edges: .bottom)
             .animation(.snappy(duration: 0.25), value: toast)
         }
-        .task { await model.load(channel: .hot, reset: true) }
+        .task {
+            DDAppearance.applyToWindows(
+                UserDefaults.standard.string(forKey: DDAppearance.key)
+                    ?? DDAppearance.dark.rawValue)
+            await model.load(channel: .hot, reset: true)
+        }
         .sheet(isPresented: $showLogin) { LoginView() }
         .sheet(item: $authorItem) { item in
             AuthorView(authorId: item.authorId, fallbackName: item.authorName,
@@ -228,6 +233,7 @@ struct ContentView: View {
                         Task { await model.load(channel: channel, reset: false) }
                     },
                     onAuthorTap: { authorItem = $0 },
+                    onSettings: { tab = .profile },
                     showToast: showToast)
             }
             topBar(safeTop: safeTop)

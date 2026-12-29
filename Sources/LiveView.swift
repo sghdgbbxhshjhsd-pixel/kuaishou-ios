@@ -461,6 +461,7 @@ struct LiveRoomView: View {
         }
         .background(Color(white: 0.07))
         .environment(\.colorScheme, .dark)
+        .dyEdgeBack { dismiss() }
         .task { await model.start() }
         .onDisappear {
             model.stop()

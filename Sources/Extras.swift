@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// v0.7 additions: interface modes, danmaku overlay (sourced from the
 /// comment list — the web client exposes no danmaku list endpoint),
@@ -135,52 +136,65 @@ enum FeedCache {
     }
 }
 
-// MARK: - Danmaku overlay
+// MARK: - Danmaku overlay (ported DYDanmakuEngine)
 
-/// Scrolling danmaku layer. The web client has no danmaku list
-/// endpoint (only a danmakuSwitch flag), so lines are sourced from the
-/// video's real comments; sending goes through the comment endpoint.
+/// Scrolling danmaku layer rendered by the ported DouDuo engine
+/// (DouDuoPort/DYDanmakuEngine.swift). The Kuaishou web client exposes
+/// no danmaku list endpoint (only a danmakuSwitch flag), so lines are
+/// sourced from the video's real comments, staggered over the first
+/// minute and looped with the video; sending goes through the comment
+/// endpoint (comments sheet). Clock syncs to the AVPlayer every 0.25s
+/// exactly like DouDuo's DYDanmakuClock usage.
 struct DanmakuOverlay: View {
     let photoId: String
-    @State private var lines: [String] = []
-    @State private var start = Date()
+    var player: AVPlayer? = nil
+    @State private var items: [DYDanmaku] = []
+    @State private var clock = DYDanmakuClock()
+    @AppStorage(DYDanmakuStyle.fontSizeKey) private var fontSize = DYDanmakuStyle.defaultFontSize
+    @AppStorage(DYDanmakuStyle.opacityKey) private var opacity = DYDanmakuStyle.defaultOpacity
+    private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                let elapsed = context.date.timeIntervalSince(start)
-                ZStack(alignment: .topLeading) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { i, text in
-                        let lane = i % 6
-                        let speed = 55.0 + Double((i * 37) % 40)
-                        let cycle = Double(geo.size.width + 320) / speed
-                        let t = (elapsed + Double(i) * 1.7)
-                            .truncatingRemainder(dividingBy: cycle)
-                        let x = geo.size.width - CGFloat(t * speed)
-                        Text(text)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .shadow(color: .black.opacity(0.7), radius: 2, y: 1)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .offset(x: x, y: CGFloat(lane) * 26 + 8)
-                    }
-                }
-            }
+            let region = DYDanmakuPolicy.region(height: geo.size.height,
+                                                topInset: 0, density: .standard)
+            DYDanmakuLiveSurface(items: items, clock: clock,
+                                 regionTop: region.top,
+                                 regionHeight: max(0, region.bottom - region.top),
+                                 lanes: max(1, region.lanes),
+                                 density: .standard, deduplicate: true,
+                                 fontSize: CGFloat(fontSize), opacity: CGFloat(opacity))
         }
         .allowsHitTesting(false)
+        .onReceive(timer) { _ in
+            guard let player else {
+                clock.sync(clock.now(Date()), playing: true, rate: 1)
+                return
+            }
+            let t = player.currentTime().seconds
+            clock.sync(t.isFinite ? t : 0,
+                       playing: player.rate != 0,
+                       rate: Double(max(player.rate, 0.25)))
+        }
         .task(id: photoId) {
-            lines = []
-            start = Date()
+            items = []
+            clock = DYDanmakuClock()
             let resp = await KSAPI.post(
                 path: "/rest/v/photo/comment/list",
                 body: ["photoId": photoId, "pcursor": ""])
             let list = (resp.json["rootCommentsV2"] as? [[String: Any]])
                 ?? (resp.json["rootComments"] as? [[String: Any]]) ?? []
-            lines = list.compactMap { $0["content"] as? String }
+            let texts = list.compactMap { $0["content"] as? String }
                 .filter { !$0.isEmpty && $0.count <= 40 }
-                .prefix(30)
-                .map { $0 }
+                .prefix(40)
+            // No per-line timestamps exist; stagger evenly across the
+            // first minute so the engine schedules them like native
+            // danmaku. They replay when the video loops (clock wraps,
+            // engine restart is driven by seek epoch on page change).
+            items = texts.enumerated().map { i, text in
+                DYDanmaku(id: "\(photoId)-dm-\(i)", text: text,
+                          offset: Double(i) * 1.6)
+            }
         }
     }
 }

@@ -177,6 +177,7 @@ struct CommentsView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if model.comments.isEmpty && !model.loading {
                     KSEmptyState(icon: "bubble.left.and.bubble.right",

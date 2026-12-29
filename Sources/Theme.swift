@@ -11,8 +11,8 @@
 import SwiftUI
 
 enum KSTheme {
-    /// Kuaishou accent (DouDuo uses Douyin red 1.0/0.17/0.33 in the same role).
-    static let accent = Color(red: 1.0, green: 0.19, blue: 0.33)
+    /// Kuaishou accent orange (DouDuo uses Douyin red in the same role; DDTheme.accent in DouDuoPort/Theme.swift matches).
+    static let accent = Color(red: 1.0, green: 0.31, blue: 0.0) // Kuaishou orange #FF5000 (v0.8)
     static let collectYellow = Color(red: 1.0, green: 0.78, blue: 0.15)
     static let sheetCornerRadius: CGFloat = 32
 
@@ -32,40 +32,9 @@ extension View {
 
     /// DouDuo ddGlassCircle: iOS 26 liquid glass, ultraThinMaterial below.
     /// Scoped to dark so glass over video stays dark in light mode.
-    @ViewBuilder
-    func ksGlassCircle(_ tint: Color? = nil) -> some View {
-        if #available(iOS 26.0, *) {
-            if let tint {
-                self.foregroundStyle(.primary)
-                    .glassEffect(.regular.tint(tint.opacity(0.22)).interactive(),
-                                 in: .circle)
-                    .environment(\.colorScheme, .dark)
-            } else {
-                self.foregroundStyle(.primary)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .environment(\.colorScheme, .dark)
-            }
-        } else {
-            self.foregroundStyle(.primary)
-                .background(tint.map { $0.opacity(0.22) } ?? .clear, in: Circle())
-                .background(.ultraThinMaterial, in: Circle())
-                .environment(\.colorScheme, .dark)
-        }
-    }
+    func ksGlassCircle(_ tint: Color? = nil) -> some View { ddMediaGlassCircle(tint) }
 
-    /// DouDuo ddGlassCapsule: vertical liquid-glass capsule (rail backing).
-    @ViewBuilder
-    func ksGlassCapsule() -> some View {
-        if #available(iOS 26.0, *) {
-            self.foregroundStyle(.primary)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .environment(\.colorScheme, .dark)
-        } else {
-            self.foregroundStyle(.primary)
-                .background(.ultraThinMaterial, in: Capsule())
-                .environment(\.colorScheme, .dark)
-        }
-    }
+    func ksGlassCapsule() -> some View { ddMediaGlassCapsule() }
 
     /// DouDuo sheet corner radius (DDTheme.sheetCornerRadius = 32).
     @ViewBuilder
@@ -75,70 +44,6 @@ extension View {
         } else {
             self
         }
-    }
-}
-
-// MARK: - Right action rail (adapted from DYRailCapsule / DYRailColumn)
-
-struct KSRailSlot: Identifiable {
-    let id: String
-    let icon: String
-    var text: String = ""
-    var tint: Color = .white
-    let action: () -> Void
-}
-
-/// Vertical glass capsule of line-icon actions, count under each icon.
-/// Geometry from DouDuo: capsule width 44 in a 54 column, glyph frame 34,
-/// slot height 50 with count / 36 without, item spacing 9.
-struct KSRailCapsule: View {
-    let slots: [KSRailSlot]
-    static let columnWidth: CGFloat = 54
-    static let width: CGFloat = 44
-
-    var body: some View {
-        VStack(spacing: KSTheme.actionItemSpacing) {
-            ForEach(slots) { slot in
-                Button(action: slot.action) {
-                    VStack(spacing: 2) {
-                        Image(systemName: slot.icon)
-                            .font(.system(size: KSTheme.actionGlyphSize,
-                                          weight: .regular, design: .rounded))
-                            .foregroundStyle(slot.tint)
-                            .frame(width: 34, height: 34)
-                        if !slot.text.isEmpty {
-                            Text(slot.text)
-                                .font(.caption2.weight(.medium).monospacedDigit())
-                                .foregroundStyle(KSTheme.onMediaSecondary)
-                                .lineLimit(1).minimumScaleFactor(0.7)
-                        }
-                    }
-                    .frame(width: Self.width,
-                           height: slot.text.isEmpty ? 36 : 50,
-                           alignment: .top)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.vertical, 8)
-        .frame(width: Self.width)
-        .ksGlassCapsule()
-        .frame(width: Self.columnWidth)
-    }
-}
-
-/// Standalone glass "more" circle under the rail (DouDuo DYRailMoreLabel).
-struct KSRailMoreLabel: View {
-    var body: some View {
-        Image(systemName: "ellipsis")
-            .font(.system(size: KSTheme.moreGlyphSize,
-                          weight: .regular, design: .rounded))
-            .foregroundStyle(.white)
-            .frame(width: KSRailCapsule.width, height: KSRailCapsule.width)
-            .contentShape(Circle())
-            .ksGlassCircle()
-            .frame(width: KSRailCapsule.columnWidth)
     }
 }
 

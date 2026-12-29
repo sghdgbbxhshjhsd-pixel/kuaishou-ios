@@ -164,7 +164,7 @@ struct ProfileView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 22)
 
-                Text("快手原型 v0.7.0 · 界面基于 DouDuo (GPL-3.0) 修改")
+                Text("快手原型 v0.8.0 · 界面一比一复刻 DouDuo (GPL-3.0)，移植清单见 README")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.3))
                     .padding(.top, 18)
@@ -195,39 +195,106 @@ struct ProfileView: View {
     }
 
     @ObservedObject private var settings = AppSettings.shared
+    @AppStorage(DDAppearance.key) private var appearance = DDAppearance.dark.rawValue
+    @AppStorage(DYCameraCutout.key) private var islandRing = true
+    @AppStorage(DYDanmakuStyle.fontSizeKey) private var danmakuFontSize = DYDanmakuStyle.defaultFontSize
+    @AppStorage(DYDanmakuStyle.opacityKey) private var danmakuOpacity = DYDanmakuStyle.defaultOpacity
 
+    /// Settings block in DouDuo DYSettingsScreen row style
+    /// (DDSettingRow: 29pt tinted icon tile, body title, footnote
+    /// subtitle, green toggles). Every row is wired; Douyin-only
+    /// groups （私信续火花/电视/离线下载） are omitted, not faked.
     private var settingsBlock: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             Text("设置")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
-            HStack(spacing: 8) {
-                Text("界面模式")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.7))
-                Spacer()
-                ForEach(UIMode.allCases, id: \.rawValue) { mode in
-                    Button(mode.rawValue) { settings.uiMode = mode }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(settings.uiMode == mode
-                                         ? .white : .white.opacity(0.55))
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(settings.uiMode == mode
-                                    ? KSTheme.accent
-                                    : Color.white.opacity(0.1),
-                                    in: Capsule())
-                        .buttonStyle(.plain)
+                .padding(.bottom, 10)
+            DDSettingRow(icon: "circle.lefthalf.filled", tint: DDSettingTint.gray,
+                         title: "外观") {
+                Picker("外观", selection: $appearance) {
+                    ForEach(DDAppearance.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 192)
+                .onChange(of: appearance) { _, raw in
+                    DDAppearance.applyToWindows(raw)
                 }
             }
-            Toggle("弹幕", isOn: $settings.danmakuOn)
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.85))
-                .tint(KSTheme.accent)
-            Toggle("环境光", isOn: $settings.ambientOn)
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.85))
-                .tint(KSTheme.accent)
+            divider
+            DDSettingRow(icon: "rectangle.3.group.fill", tint: DDSettingTint.gray,
+                         title: "界面模式", subtitle: "默认 / 简洁 / 极简（沉浸）") {
+                Picker("界面模式", selection: $settings.uiMode) {
+                    ForEach(UIMode.allCases, id: \.rawValue) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 192)
+                .labelsHidden()
+            }
+            divider
+            DDSettingRow(icon: "text.bubble.fill", tint: DDSettingTint.orange,
+                         title: "弹幕", subtitle: "评论滚动弹幕（网页端无原生弹幕接口）") {
+                Toggle("", isOn: $settings.danmakuOn)
+                    .labelsHidden()
+                    .tint(Color(uiColor: .systemGreen))
+            }
+            if settings.danmakuOn {
+                HStack(spacing: 12) {
+                    Text("字号").font(.footnote).foregroundStyle(.white.opacity(0.7))
+                    Slider(value: $danmakuFontSize, in: DYDanmakuStyle.fontSizeRange)
+                        .tint(KSTheme.accent)
+                    Text("\(Int(danmakuFontSize))")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 24)
+                }
+                .padding(.leading, 43).padding(.vertical, 4)
+                HStack(spacing: 12) {
+                    Text("透明").font(.footnote).foregroundStyle(.white.opacity(0.7))
+                    Slider(value: $danmakuOpacity, in: DYDanmakuStyle.opacityRange)
+                        .tint(KSTheme.accent)
+                    Text("\(Int(danmakuOpacity * 100))%")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 36)
+                }
+                .padding(.leading, 43).padding(.vertical, 4)
+            }
+            divider
+            DDSettingRow(icon: "lightbulb.fill", tint: DDSettingTint.orange,
+                         title: "环境光", subtitle: "视频四周模糊封面填充") {
+                Toggle("", isOn: $settings.ambientOn)
+                    .labelsHidden()
+                    .tint(Color(uiColor: .systemGreen))
+            }
+            divider
+            DDSettingRow(icon: "circle.dashed", tint: DDSettingTint.blue,
+                         title: "灵动岛进度圈", subtitle: "极简模式下套在灵动岛外") {
+                Toggle("", isOn: $islandRing)
+                    .labelsHidden()
+                    .tint(Color(uiColor: .systemGreen))
+            }
+            divider
+            Button {
+                Task {
+                    _ = await ImageCache.shared.clear()
+                    DYActionHUD.show("图片缓存已清理", icon: "trash")
+                }
+            } label: {
+                DDSettingRow(icon: "internaldrive.fill", tint: DDSettingTint.green,
+                             title: "清理图片缓存") {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.35))
+                }
+            }
+            .buttonStyle(.plain)
             if !BlockedTags.all().isEmpty {
+                divider
                 VStack(alignment: .leading, spacing: 8) {
                     Text("已屏蔽标签")
                         .font(.footnote)
@@ -248,11 +315,17 @@ struct ProfileView: View {
                         }
                     }
                 }
+                .padding(.top, 10)
             }
         }
         .padding(16)
         .background(Color.white.opacity(0.06),
                     in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var divider: some View {
+        Divider().overlay(Color.white.opacity(0.08))
+            .padding(.leading, 43).padding(.vertical, 6)
     }
 
     private func refreshAndLoad() async {

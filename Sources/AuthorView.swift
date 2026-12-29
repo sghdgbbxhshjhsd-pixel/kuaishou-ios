@@ -148,6 +148,7 @@ struct AuthorView: View {
             }
         }
         .background(Color.black)
+        .dyEdgeBack { dismiss() }
         .animation(.snappy(duration: 0.25), value: toast)
         .task { await model.load(reset: true) }
         .fullScreenCover(item: Binding(
